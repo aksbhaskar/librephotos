@@ -582,6 +582,34 @@ Init is a library before the update: migration 0018 writes the time of every eve
 
 Left out: the cover (the first photo, the continued event's cover), the top-two cut of the town counts (the model keeps the set of towns), and the interleaving inside a rebuild (one batch, one transaction on the connection).
 
+## LocalPhotoEdit
+
+The photo editor's edits on this computer (`apps/desktop/src/edits/pictureEdits.ts`, `packages/local-db/src/queries/local-photo-edits.ts`, the triggers of migration `local_photo_edit`). Promises: a picture is only shown with the settings last saved for it (`RightPicture`); once the library has read its folders, every photo that still exists has its edit, also after it was renamed, moved or written by the app, its folder was removed and added again, or the database was rebuilt (`Kept`); a photo has one edit (`OneEditPerPhoto`).
+
+| Action | Code |
+|---|---|
+| `Open`, `Close`, `Save`, `Revert` | `openPictureEdit`, `savePictureEdit`, `revertPictureEdit` in the photo's lane; `saveLocalPhotoEdit` writes only while the row has the file the editor opened (`SaveCheck`); `dropStrays` removes older edits of that file (`DropDetached`) |
+| `AppWrite` | `keepingPictureEdit` around `writeMetadata` and `rotateFile`, in the index's lane, then `followLocalPhotoEdit` (`FollowWrites`) |
+| `OpenLoose`, `IndexNew`, `IndexBack`, `IndexChange` | `upsertLooseFile`, `upsertWalkedFiles`: triggers `local_photo_edit_reused`, `local_photo_edit_back` (`Reattach`) and `local_photo_edit_changed` (`IdCheck`) |
+| `IndexGone`, `IndexRename` | `removeLocalPaths`, `renameLocalPaths`: trigger `local_photo_edit_moved` (`Successor`) |
+| `Put`, `Erase`, `Move` | another program changes the folder; the index sees it later |
+| `Wipe` | `wipeAndRebuild`, which keeps `local_photo_edit` |
+
+Every config has 2 paths, 2 pictures with 2 revisions each, and one open editor. The code was also checked once with 2 recipes (2.7 million states, ok); one recipe keeps the run short.
+
+| Config | Changed | Kind | Expected |
+|---|---|---|---|
+| LocalPhotoEditCode | | current code | ok |
+| LocalPhotoEditNoStamp | `StampShown` FALSE | mutation: an edit is shown on a file without comparing the file on disk with the one it was made for | RightPicture |
+| LocalPhotoEditNoSaveCheck | `SaveCheck` FALSE | mutation: a save does not check that the file is still the one the editor opened | RightPicture |
+| LocalPhotoEditNoFollow | `FollowWrites` FALSE | mutation: saving a rating or turning the file does not move the edit to the new size and time | Kept |
+| LocalPhotoEditNoSuccessor | `Successor` FALSE | mutation: no trigger hands the edit of a row that goes to the row that takes over its file | Kept |
+| LocalPhotoEditNoReattach | `Reattach` FALSE | mutation: no trigger gives a kept edit back to a row that comes with its file | Kept |
+| LocalPhotoEditNoIdCheck | `IdCheck` FALSE | mutation: a row that takes another file keeps the edit under its id | Kept |
+| LocalPhotoEditKeepDetached | `DropDetached` FALSE | mutation: a save or a revert leaves older edits of the same file that no row holds | RightPicture |
+
+Last confirmed against the code at feat/desktop-offline-editor.
+
 ## Needs no model
 
 - **Editable fields** (`useEditable`) save one after the other, and the typed value stays on screen until the file shows it (`WriteBack` is the file).

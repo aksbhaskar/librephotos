@@ -4907,6 +4907,74 @@
       "mutation": "a late sync does not compare the file's mtimes with the app's write, so after another app saved the file and the library read it, the retry puts the app's older value back into the library"
     },
     {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditCode.cfg",
+      "expect": "ok"
+    },
+    {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditNoStamp.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "RightPicture"
+      },
+      "mutation": "an edit is shown on a file without comparing the file on disk with the one it was made for"
+    },
+    {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditNoSaveCheck.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "RightPicture"
+      },
+      "mutation": "a save does not check that the file is still the one the editor opened"
+    },
+    {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditNoFollow.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "Kept"
+      },
+      "mutation": "saving a rating or turning the file does not move the edit to the new size and time"
+    },
+    {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditNoSuccessor.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "Kept"
+      },
+      "mutation": "no trigger hands the edit of a row that goes to the row that takes over its file"
+    },
+    {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditNoReattach.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "Kept"
+      },
+      "mutation": "no trigger gives a kept edit back to a row that comes with its file"
+    },
+    {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditNoIdCheck.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "Kept"
+      },
+      "mutation": "a row that takes another file keeps the edit under its id"
+    },
+    {
+      "spec": "desktop-data/LocalPhotoEdit.tla",
+      "config": "desktop-data/LocalPhotoEditKeepDetached.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "RightPicture"
+      },
+      "mutation": "a save or a revert leaves older edits of the same file that no row holds"
+    },
+    {
       "spec": "desktop-io/BackupPause.tla",
       "config": "desktop-io/BackupPause.cfg",
       "expect": "ok"
@@ -5616,6 +5684,61 @@
         "name": "OldPartsSwept"
       },
       "mutation": "no sweep, so an old part file an earlier run left next to the target survives every later download"
+    },
+    {
+      "spec": "desktop-io/ExportCopy.tla",
+      "config": "desktop-io/ExportCopyCode.cfg",
+      "expect": "ok"
+    },
+    {
+      "spec": "desktop-io/ExportCopy.tla",
+      "config": "desktop-io/ExportCopyNoFirstCheck.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "OfTheEditedPhoto"
+      },
+      "mutation": "an export does not compare the file with the one the edit was made for"
+    },
+    {
+      "spec": "desktop-io/ExportCopy.tla",
+      "config": "desktop-io/ExportCopyNoSecondCheck.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "OfTheEditedPhoto"
+      },
+      "mutation": "an export does not look at the file again after it read the picture"
+    },
+    {
+      "spec": "desktop-io/ExportCopy.tla",
+      "config": "desktop-io/ExportCopyMoveReplaces.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "NothingOverwritten"
+      },
+      "mutation": "the copy is moved over a name that was taken since it was found free"
+    },
+    {
+      "spec": "desktop-io/EditedPictures.tla",
+      "config": "desktop-io/EditedPicturesCode.cfg",
+      "expect": "ok"
+    },
+    {
+      "spec": "desktop-io/EditedPictures.tla",
+      "config": "desktop-io/EditedPicturesNoTicket.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "NeverRefused"
+      },
+      "mutation": "a cancelled render answers the request that asked for the same picture again"
+    },
+    {
+      "spec": "desktop-io/EditedPictures.tla",
+      "config": "desktop-io/EditedPicturesGiveUpAny.cfg",
+      "expect": {
+        "status": "invariant",
+        "name": "NeverRefused"
+      },
+      "mutation": "one view that moves on cancels the picture for the others"
     },
     {
       "spec": "mobile-device/AuthFlip.tla",

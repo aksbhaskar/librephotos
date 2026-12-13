@@ -4,6 +4,7 @@ import { FINGERPRINT_PENDING, HASH_STATE_UNREADABLE } from "../schema";
 import type { AppDatabase } from "../types";
 import { chunk, inList, BATCH_SIZE } from "../writers";
 import { appOnlyHas, clampRating, isFavoriteSql, keywordsJson } from "./local-edits";
+import { SHOWN_PHOTO_EDIT } from "./local-photo-edits";
 
 export type FolderRoot = {
   id: string;
@@ -177,7 +178,7 @@ export function upsertWalkedSql(root: { id: string; path: string }, batch: reado
           md5 = CASE WHEN ${changed} THEN NULL ELSE local_asset.md5 END,
           phash = CASE WHEN ${changed} THEN NULL ELSE local_asset.phash END,
           phash_state = CASE WHEN ${changed} THEN NULL ELSE local_asset.phash_state END,
-          meta_state = CASE WHEN ${changed} OR ${sidecarChanged} THEN 'pending' ELSE local_asset.meta_state END,
+          meta_state = CASE WHEN ${changed} OR ${sidecarChanged} OR local_asset.folder IS NULL THEN 'pending' ELSE local_asset.meta_state END,
           taken_at = CASE WHEN ${changed} AND NOT ${keptDate} THEN NULL ELSE local_asset.taken_at END,
           created_at = CASE WHEN ${changed} AND NOT ${keptDate} THEN w.mtime ELSE local_asset.created_at END,
           bucket_day = CASE WHEN ${changed} AND NOT ${keptDate} THEN w.day ELSE local_asset.bucket_day END,
@@ -544,10 +545,11 @@ export type LibraryAssetRow = {
   stack_id: string | null;
   stack_count: number | null;
   raw_variant_count: number;
+  edit: string | null;
 };
 
 export const LIBRARY_ASSET_COLUMNS = sql`la.id AS id, la.uri AS uri, la.name AS name, la.type AS type,
-  la.width AS width, la.height AS height, la.created_at AS created_at, ${DAY} AS bucket_day,
+  la.width AS width, la.height AS height, ${SHOWN_PHOTO_EDIT} AS edit, la.created_at AS created_at, ${DAY} AS bucket_day,
   la.size_bytes AS size_bytes, la.hash AS hash, la.meta_state AS meta_state,
   (la.taken_at IS NOT NULL) AS dated,
   (SELECT uq.state FROM upload_queue uq WHERE uq.asset_id = la.id) AS upload_state,

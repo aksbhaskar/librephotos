@@ -13,6 +13,7 @@ import {
   enqueueBackups,
   folderRoots,
   getMeta,
+  localAssetByUri,
   knownFilesIn,
   knownFolderFiles,
   fillServerHashes,
@@ -142,6 +143,27 @@ async function syncPaths(root: FolderRoot, paths: readonly string[]): Promise<vo
 
 export function writeLooseFile(entry: FsEntry): Promise<string> {
   return inLane(() => upsertLooseFile(db, entry));
+}
+
+async function readPathAgain(path: string): Promise<void> {
+  const root = await rootOf(path);
+  if (root) return syncPaths(root, [path]);
+  const row = await localAssetByUri(db, path);
+  const [entry] = await statPaths([path]);
+  if (row && entry) await upsertLooseFile(db, entry);
+}
+
+export function syncPath(path: string): Promise<void> {
+  return inLane(() => readPathAgain(path));
+}
+
+export function changingFile<T>(path: string, change: () => Promise<T>, followed: () => Promise<void>): Promise<T> {
+  return inLane(async () => {
+    const result = await change();
+    await followed();
+    await readPathAgain(path);
+    return result;
+  });
 }
 
 const versionsOf = (rows: readonly ({ uri: string } & FileVersion)[]): Map<string, FileVersion> =>

@@ -213,7 +213,7 @@ fn gps_coord(exif: &Exif, tag: Tag, ref_tag: Tag, neg: &str) -> Option<f64> {
     deg.is_finite().then_some(sign * deg)
 }
 
-fn fill_from_exif(info: &mut ImageInfo, exif: &Exif) {
+pub(crate) fn fill_from_exif(info: &mut ImageInfo, exif: &Exif) {
     info.taken_at = info.taken_at.take().or_else(|| {
         ascii(exif, Tag::DateTimeOriginal)
             .or_else(|| ascii(exif, Tag::DateTime))
@@ -361,14 +361,14 @@ fn apply_xmp(info: &mut ImageInfo, path: &Path, embedded: bool) {
     info.writable_in_file = xmp::files::writes_into_file(path);
 }
 
-fn read_exif_file(path: &Path) -> Option<Exif> {
+pub(crate) fn read_exif_file(path: &Path) -> Option<Exif> {
     let f = std::fs::File::open(path).ok()?;
     exif::Reader::new()
         .read_from_container(&mut std::io::BufReader::new(f))
         .ok()
 }
 
-fn image_dims(path: &Path, ext: &str) -> Option<(u32, u32)> {
+pub(crate) fn image_dims(path: &Path, ext: &str) -> Option<(u32, u32)> {
     if is_jpeg(ext) {
         let head = jpegmeta::read_head(path).ok()?;
         let h = jpegmeta::parse_head(&head)?;

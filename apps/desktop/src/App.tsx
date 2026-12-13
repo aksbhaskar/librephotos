@@ -8,6 +8,7 @@ import { ConfirmDelete, DropOverlay, EmptyState, FolderAccessHint, Toasts, useTo
 import { ShortcutsOverlay } from "./chrome/ShortcutsOverlay";
 import { viewerCommand, type ViewerCommand } from "./chrome/viewerKeys";
 import { TopBar, type TopBarActions } from "./chrome/TopBar";
+import { canEdit } from "@librephotos/photo-editor/engine/canEdit";
 import {
   clearThumbnailCache,
   copyImage,
@@ -26,7 +27,7 @@ import {
   type FileEntry,
 } from "./ipc";
 import { useLanguage, useT } from "./i18n";
-import { folderOf, formatBytes } from "./lib/format";
+import { baseName, folderOf, formatBytes } from "./lib/format";
 import { errorText } from "./lib/infoCache";
 import { setPreferences, usePreferences } from "./db/preferences";
 import { setViewerShowing } from "./lib/colorScheme";
@@ -41,6 +42,10 @@ import { Stage, useNeighbours, type StageHandle } from "./stage/Stage";
 import { toggleStageVideo } from "./stage/videoPlayback";
 import { inPhotoLane, onLateSyncProblem, type PhotoEdit, type SaveResult } from "./edits/photoEdits";
 import { useServerEditable } from "./edits/serverEdits";
+import { exportPictureEdit, keepingPictureEdit, turnPictureEdit, useShownEdits } from "./edits/pictureEdits";
+import { withShownEdits } from "./edits/shownEdit";
+import { leaveEditor } from "./editor/leaveGuard";
+import { LazyPhotoEditor } from "./editor/LazyPhotoEditor";
 import { useEditable, type EditControls } from "./edits/useEditable";
 import { peekServerPhoto, useAccountMatches } from "./viewer/serverPhoto";
 import { linkedServerEntry } from "./viewer/serverActions";
@@ -159,7 +164,10 @@ export function App() {
     () => overChrome.current || confirmFile !== null || shortcutsOpen || (slideshow && slideshowPaused),
   );
 
-  const files = useMemo(() => view?.files ?? [], [view]);
+  const shownEdits = useShownEdits();
+  const files = useMemo(() => withShownEdits(view?.files ?? [], shownEdits), [view, shownEdits]);
+  const [editing, setEditing] = useState<FileEntry | null>(null);
+  const closeEditor = useCallback(() => setEditing(null), []);
   const index = view?.index ?? 0;
   const current = files[index] ?? null;
   const neighbours = useNeighbours(files, index);
@@ -170,7 +178,7 @@ export function App() {
   const openSeq = useRef(0);
   const hasView = useRef(false);
   hasView.current = view !== null && view.files.length > 0;
-  const openPath = useCallback(
+  const openPathNow = useCallback(
     async (path: string) => {
       const seq = ++openSeq.current;
       pendingSlideshow.current = false;
@@ -191,6 +199,13 @@ export function App() {
       }
     },
     [push],
+  );
+  const openPath = useCallback(
+    (path: string): Promise<void> =>
+      new Promise(resolve => {
+        leaveEditor(() => void openPathNow(path).then(resolve));
+      }),
+    [openPathNow],
   );
 
   useEffect(() => {
@@ -238,7 +253,7 @@ export function App() {
   useEffect(() => {
     if (files.length < 2) return;
     const timer = window.setTimeout(() => {
-      const local = files.filter(f => !isServerEntry(f));
+      const local = files.filter(f => !isServerEntry(f) && !f.edit);
       if (local.length > 1) prewarmThumbs(nearestFirst(local, Math.min(indexRef.current, local.length - 1))).catch(() => undefined);
     }, PREWARM_DELAY_MS);
     return () => window.clearTimeout(timer);
@@ -503,7 +518,8 @@ export function App() {
       stageRef.current?.rotateView(clockwise ? 1 : -1);
       rotateChain.current = rotateChain.current.then(async () => {
         try {
-          const modifiedMs = await inPhotoLane(file.path, () => rotateFile(file.path, clockwise));
+          if (await turnPictureEdit(file.path, clockwise)) return;
+          const modifiedMs = await inPhotoLane(file.path, () => keepingPictureEdit(file.path, () => rotateFile(file.path, clockwise)));
           setView(v =>
             v ? { ...v, files: v.files.map(f => (f.path === file.path ? { ...f, modifiedMs } : f)) } : v,
           );
@@ -518,9 +534,24 @@ export function App() {
   const copy = useCallback(() => {
     if (!current || current.kind === "video" || isServerEntry(current)) return;
     const name = current.name;
-    copyImage(current.path).then(
+    copyImage(current.path, current.edit?.recipe ?? null).then(
       () => push(t("viewer.copied", { name })),
       (err: unknown) => push(t("viewer.copyFailed", { name, error: errorText(err) }), "error"),
+    );
+  }, [current, push]);
+
+  const editCurrent = useCallback(() => {
+    if (!current || current.kind === "video" || isServerEntry(current)) return;
+    if (canEdit()) setEditing(current);
+    else push(t("editor.unsupported.long"), "error");
+  }, [current, push]);
+
+  const exportCopy = useCallback(() => {
+    if (!current?.edit) return;
+    const { name } = current;
+    exportPictureEdit(current.path).then(
+      path => push(t("viewer.exported", { name: baseName(path) })),
+      (err: unknown) => push(t("viewer.exportFailed", { name, error: errorText(err) }), "error"),
     );
   }, [current, push]);
 
@@ -567,6 +598,8 @@ export function App() {
     rotate,
     remove: () => requestDelete(false),
     copy,
+    edit: current && current.kind !== "video" && !onServer ? editCurrent : undefined,
+    exportCopy: current?.edit ? exportCopy : undefined,
     reveal,
     toggleInfo: () => setInfoOpen(o => !o),
     slideshow: () => (slideshow ? stopSlideshow() : startSlideshow()),
@@ -645,6 +678,8 @@ export function App() {
         return copy();
       case "open":
         return openDialog();
+      case "edit":
+        return editCurrent();
       case "favorite":
         if (current?.kind !== "video") edits.toggleFavorite();
         return;
@@ -659,7 +694,7 @@ export function App() {
   };
 
   const onKey = (e: KeyboardEvent) => {
-    if (confirmFile || shortcutsOpen) return;
+    if (confirmFile || shortcutsOpen || editing) return;
     const target = e.target;
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
     if (target instanceof HTMLSelectElement && !slideshow) return;
@@ -716,6 +751,15 @@ export function App() {
         />
         <Toasts toasts={toasts} onDismiss={dismiss} />
         {shortcutsOpen && <ShortcutsOverlay onClose={() => setShortcutsOpen(false)} />}
+      </div>
+    );
+  }
+
+  if (editing) {
+    return (
+      <div className="app">
+        <LazyPhotoEditor key={editing.path} file={editing} onServer={linked !== null} notify={push} onClose={closeEditor} />
+        <Toasts toasts={toasts} onDismiss={dismiss} />
       </div>
     );
   }

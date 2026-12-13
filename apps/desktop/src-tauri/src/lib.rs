@@ -3,6 +3,7 @@ pub mod cache;
 pub mod commands;
 pub mod decode;
 pub mod diskcache;
+pub mod editing;
 pub mod filelock;
 pub mod folder_access;
 pub mod formats;
@@ -39,6 +40,7 @@ use std::thread::JoinHandle;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
+use crate::editing::queue::EditedPictures;
 use crate::pipeline::{Pipeline, Priority};
 use crate::request::{Kind, THUMB_EDGE};
 use crate::tiles::{TileInfo, TileService};
@@ -133,8 +135,12 @@ async fn reveal_in_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn copy_image(path: String) -> Result<(), String> {
-    blocking(move || ops::copy_image(&path)).await
+async fn copy_image(path: String, edit: Option<String>) -> Result<(), String> {
+    blocking(move || {
+        let edit = edit.as_deref().map(editing::Edit::parse).transpose()?;
+        ops::copy_image(&path, edit.as_ref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -149,6 +155,39 @@ async fn tile_info(
 #[tauri::command]
 fn tile_release(tiles: State<'_, TileService>, path: String) {
     tiles.release(std::path::Path::new(&path));
+}
+
+#[tauri::command]
+async fn edited_give_up(
+    edited: State<'_, EditedPictures>,
+    kind: String,
+    query: String,
+) -> Result<(), String> {
+    let edited = edited.inner().clone();
+    blocking(move || {
+        let request = request::parse(&kind, Some(&query))?;
+        if let Some(edit) = &request.edit {
+            edited.give_up(&request, edit);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_edited(
+    path: String,
+    edit: String,
+    modified_ms: i64,
+    size: u64,
+) -> Result<String, String> {
+    blocking(move || {
+        let edit = editing::Edit::parse(&edit)?;
+        let known = Some((modified_ms, size));
+        let copy = editing::export::export(std::path::Path::new(&path), &edit, known)?;
+        Ok(copy.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -345,6 +384,8 @@ pub fn run() {
     }
     preload_initial(&pipeline, None);
     let for_protocol = pipeline.clone();
+    let edited = EditedPictures::new(pipeline.disk().cloned());
+    let edited_for_protocol = edited.clone();
     let tiles = TileService::new(tiles::disk::default_root(), tiles::disk::DEFAULT_CAP_BYTES);
     let tile_handler = tiles.clone();
     let map_tiles = osm::open();
@@ -358,6 +399,7 @@ pub fn run() {
     with_single_instance(builder)
         .plugin(tauri_plugin_dialog::init())
         .manage(pipeline)
+        .manage(edited)
         .setup(|app| {
             let _ = commands::APP.set(app.handle().clone());
             if let Some(outcome) = appdirs::import_installer_data() {
@@ -401,8 +443,12 @@ pub fn run() {
             } else if tiles::is_tile_url(request.uri().path()) {
                 let query = request.uri().query();
                 tiles::handle(&tile_handler, query, move |r| responder.respond(r));
+            } else if request.uri().path() == "/edit-source" {
+                protocol::source_file(request.uri().query(), move |r| responder.respond(r));
             } else {
-                protocol::handle(&for_protocol, &request, move |r| responder.respond(r));
+                protocol::handle(&for_protocol, &edited_for_protocol, &request, move |r| {
+                    responder.respond(r)
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -423,6 +469,8 @@ pub fn run() {
             remember_folder,
             tile_info,
             tile_release,
+            edited_give_up,
+            export_edited,
             commands::server_status,
             commands::server_session,
             commands::server_prepare_sign_in,

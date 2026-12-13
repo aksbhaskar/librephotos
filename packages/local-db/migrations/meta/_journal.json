@@ -134,6 +134,13 @@
       "when": 1797117829582,
       "tag": "0019_local_asset_position",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1797166695031,
+      "tag": "0021_local_photo_edit",
+      "breakpoints": true
     }
   ]
 }

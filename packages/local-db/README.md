@@ -110,8 +110,8 @@ The algorithm (`runMigrations`), to implement the same way in Rust:
    `INSERT INTO __local_db_migrations (tag, applied_at) VALUES (?, <ms epoch>)`.
 3. If a migration's transaction fails and its tag is now recorded (another
    connection applied it), go on. If anything else fails: **wipe and rebuild**.
-   Read every row of `outbox`, `upload_queue`, `local_my_album` and
-   `local_my_album_asset`, then in ONE transaction drop
+   Read every row of `outbox`, `upload_queue`, `local_my_album`,
+   `local_my_album_asset` and `local_photo_edit`, then in ONE transaction drop
    every view, then every table except FTS shadow tables (they go with their
    virtual table), recreate the bookkeeping table, apply all migrations
    (recording each), and re-insert the saved rows with only the columns the
@@ -353,6 +353,19 @@ and a changed file keeps an app-only date. `refreshFavorites` recomputes
 file whose metadata was read as pending again (the desktop runs it once, when
 its reader learned the sidecar fields). A `location` edit (`{ lat, lon }` or `null`)
 writes `latitude` and `longitude`; app-only, a later metadata read keeps it.
+
+### Photo edits on this computer
+
+`local_photo_edit` holds the desktop photo editor's edit of a file: the sparse
+recipe and the history as JSON, the output size, a `version` that guards a save
+against a newer one, and the size and modified time of the file it was made for.
+`savedLocalPhotoEdit` returns an edit only while the file still has that size and
+time; `earlierLocalPhotoEdit` returns the one made for another version of it.
+`local_library` rows carry the edit the same way (`edit`). The table has no foreign
+key: an edit whose `local_asset` row went is taken over by a row with the same size
+and time (the triggers in `0021_local_photo_edit.sql`), so it survives a move found
+by a rescan. It is among the tables a wipe keeps. The model is
+`verification/desktop-data/LocalPhotoEdit.tla`.
 
 ### Places
 

@@ -353,6 +353,24 @@ export const localMyAlbumAsset = sqliteTable(
   ]
 );
 
+export const localPhotoEdit = sqliteTable(
+  "local_photo_edit",
+  {
+    assetId: text("asset_id").primaryKey(),
+    recipe: text("recipe").notNull(),
+    history: text("history").notNull(),
+    historyCursor: integer("history_cursor").notNull(),
+    version: integer("version").notNull(),
+    width: integer("width"),
+    height: integer("height"),
+    sizeBytes: integer("size_bytes").notNull(),
+    modifiedAt: integer("modified_at").notNull(),
+    md5: text("md5"),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [index("idx_local_photo_edit_file").on(t.sizeBytes, t.modifiedAt)]
+);
+
 export const LOCAL_STACK_KINDS = ["burst"] as const;
 export type LocalStackKind = (typeof LOCAL_STACK_KINDS)[number];
 

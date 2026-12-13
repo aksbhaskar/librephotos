@@ -9,9 +9,10 @@ import {
   IconFolder,
   IconMovie,
   IconPhoto,
+  IconPhotoEdit,
 } from "@tabler/icons-react";
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
-import type { FileEntry, FileKind, ImageInfo, LatLon } from "../ipc";
+import type { FileEntry, FileKind, ImageInfo, LatLon, PictureEdit } from "../ipc";
 import type { Photo } from "@librephotos/api-client/core";
 import { useServerDetails } from "../edits/serverDetails";
 import { TARGET_LABEL, useAppSettings, type MetadataTarget } from "../edits/settings";
@@ -90,6 +91,7 @@ type DetailsProps = {
   category: ReactNode;
   onEditLocation: (() => void) | undefined;
   serverGps: { lat: number; lon: number } | null;
+  edit: PictureEdit | null;
   formats?: ReactNode;
   duplicates?: ReactNode;
 };
@@ -104,7 +106,7 @@ function localIso(ms: number): string {
   return new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
 }
 
-function Details({ info, kind, takenAt, onDate, onlineMaps, place, target, category, onEditLocation, serverGps, formats, duplicates }: DetailsProps) {
+function Details({ info, kind, takenAt, onDate, onlineMaps, place, target, category, onEditLocation, serverGps, edit, formats, duplicates }: DetailsProps) {
   const t = useT();
   const gps = info.gps ?? serverGps;
   const [editingDate, setEditingDate] = useState(false);
@@ -164,6 +166,17 @@ function Details({ info, kind, takenAt, onDate, onlineMaps, place, target, categ
         >
           {formats}
         </DetailRow>
+        {edit && (
+          <DetailRow
+            icon={IconPhotoEdit}
+            label={t("info.editedHere")}
+            title={<span data-testid="edited-here">{t("info.editedHere")}</span>}
+            sub={[
+              edit.width !== null && edit.height !== null && (edit.width !== info.width || edit.height !== info.height) && `${formatNumber(edit.width)} × ${formatNumber(edit.height)}`,
+              t("info.editedHint"),
+            ]}
+          />
+        )}
         {(camera || info.lens || chips.length > 0) && (
           <DetailRow icon={IconCamera} label={t("photopage.camera.title")} title={camera ?? t("photopage.camera.title")} sub={[info.lens]}>
             {chips.length > 0 && (
@@ -342,6 +355,7 @@ export function InfoPanel({
             }
             onEditLocation={editableValue || (owner && file.kind !== "video") ? () => setPicking(true) : undefined}
             serverGps={serverGps}
+            edit={file.edit ?? null}
             formats={<LocalFormats files={organize.formats} current={file.path} />}
             duplicates={<LocalDuplicatesRow copies={organize.copies} />}
           />

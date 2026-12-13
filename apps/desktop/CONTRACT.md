@@ -19,7 +19,7 @@ All paths are absolute OS paths (`C:\Users\...` on Windows). Errors reject with 
 | `without_recycle_bin` | `{ paths }` | `string[]`: the paths for which the app cannot confirm that `trash_file` puts the file in the Recycle Bin. On Windows a path counts unless it exists, resolves (links, junctions, `subst`) to the same volume, that volume is a fixed disk, no policy turns the bin off (`NoRecycleFiles`), its bin is not set to delete at once (`NukeOnDelete`) and the file fits its size (`MaxCapacity` or the `RecycleBinSize` policy, else a tenth of the first 40 GB and a twentieth of the rest); a network path always counts. Elsewhere only a missing path counts, as the Trash there refuses what it cannot take. |
 | `rotate_file` | `{ path, clockwise }` | `number`: the file's new modified time (ms). Rotates the file on disk losslessly where possible (EXIF orientation for JPEG/HEIC/TIFF, otherwise decode, rotate, re-encode; an animated PNG, or one whose compressed XMP inflates to more than 8 MB in all, rejects, and the UI says it rotated in view only). The UI busts its cache with the new mtime. |
 | `reveal_in_folder` | `{ path }` | `null`; opens Explorer/Finder/file manager with the file selected |
-| `copy_image` | `{ path }` | `null`; puts the decoded image (orientation applied) on the clipboard |
+| `copy_image` | `{ path, edit: string \| null }` | `null`; puts the decoded image (orientation applied), or the edited picture when `edit` is given, on the clipboard |
 | `prewarm_thumbs` | `{ paths }` | `number` queued. Replaces the pre-warm list: Rust makes the `thumb` of each file (in the given order, nearest first) into the disk cache when no other request is waiting, skipping files already cached. `[]` cancels. |
 | `remember_folder` | `{ path }` | `boolean`: in the macOS App Store build (sandboxed) keeps a security-scoped bookmark of a folder the user picked, so the app can read it again after a restart; `false` and nothing stored elsewhere |
 | `clear_cache` | none | `number`: bytes deleted from the disk cache (also cancels pre-warming) |
@@ -110,6 +110,24 @@ Errors: 404 file missing, 415 unsupported format, 500 decode failure with a plai
 
 Rust keeps an LRU cache of encoded `screen`/`thumb` responses keyed by (path, mtime, kind, w, h) and
 decodes off the main thread. The UI prefetches the neighbours (+/-2) through the same URLs.
+
+### Edited pictures
+
+`&edit=<recipe>` (the sparse recipe JSON of
+[photo-editing.md](../docs/docs/development/photo-editing.md), at most 16 KB) on a `thumb`, `screen` or
+`full` URL asks for the picture with that edit. Rust parses and range-checks the recipe itself and
+answers 400 for one it does not accept. The picture is rendered from the original in a queue of its
+own (`src-tauri/src/editing/queue.rs`): one picture and two thumbnails at a time. `edited_give_up(kind, query)` tells Rust that a view no
+longer waits; a render nobody waits for is cancelled. The cache key is the path, the file's size and
+modified time, a hash of the normalised recipe and `PIPELINE_VERSION`. `full` is only kept in memory.
+
+`/edit-source?path=` answers the editor's source picture in the server's "LPES" format. The editor
+draws its preview from it in the page, so moving a slider asks Rust for nothing.
+
+| Command | Args | Returns |
+|---|---|---|
+| `edited_give_up` | `{ kind, query }` | none |
+| `export_edited` | `{ path, edit, modifiedMs, size }` | the new file's path: `<name>-edited.jpg`, then `-edited-2`, never an existing name; refused when the file no longer has that size and modified time |
 
 ## Disk cache
 
