@@ -6,6 +6,10 @@ sidebar_position: 13
 
 <Since version="1.8.0" /> A photo is often in two duplicate groups: an exact copy is in its exact group and in the visual group of the same picture. `Duplicate.resolve` (`apps/backend/api/models/duplicate.py`) keeps one photo and trashes the others, so two resolves of overlapping groups must never trash every copy between them. The model is `verification/faces/DuplicateResolve.tla`.
 
+## Counting photos in overlapping groups
+
+<Since version="1.9.0" /> For `photos_in_duplicates`, `GET /api/duplicates/stats/` counts distinct photo IDs. A photo in both groups counts once, and the database can skip its metadata. Any membership of a photo owned by the requester counts, even in a group with just one photo. Hidden and trashed photos can count here even though `total_photos` excludes them.
+
 ## The locks
 
 `resolve`, `dismiss` and `revert` start with `_lock`, inside one `transaction.atomic()`:
