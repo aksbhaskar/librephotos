@@ -442,6 +442,7 @@ class DuplicateStatsView(APIView):
         photos_in_duplicates = (
             Photo.objects.owned_by(user)
             .filter(duplicates__isnull=False)
+            .values("pk")
             .distinct()
             .count()
         )

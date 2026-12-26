@@ -53,6 +53,8 @@ Promise: every resolve keeps a photo, so the photos two groups share keep at lea
 
 Constants: `DB` (`"pg"` or `"sqlite"`), `Requests`, `ViewChecksKeep` (the request refuses a kept photo already in the trash before the transaction; it stands for `DuplicateDetailView`, which since 1.8.0 hides the photos another group's resolve trashed, and for `auto_select_best_photo`, which never suggests a trashed photo), `Fix` (the code since 1.8.0: `resolve` also locks the group's photo rows and refuses a kept photo that is in the trash; FALSE is the code before it). The model takes the photo and group locks in one step; the code takes the photos in pk order and then the group, and `dismiss` and `revert` lock in the same order, so two reviews never wait on each other in a circle. The photo lock is FOR NO KEY UPDATE: it conflicts with itself, with the trash UPDATE and with a DELETE, but not with the FOR KEY SHARE that an insert referencing the photo takes (a Face, an album membership, a `Duplicate.photos` row), so those inserts never wait on a resolve. The model's photo lock is that conflict between resolves.
 
+Compared `DuplicateResolve` with the photo count in `DuplicateStatsView.get` at 361d8a01 plus the switch to distinct photo IDs. The count reads the union of the groups’ members, so `p` and `q` each count once. It leaves `Members`, the chosen copy, trash and locks unchanged. No model step changes.
+
 Every config uses `Requests = {"r1", "r2"}` and checks `SomeCopyKept`.
 
 | Config | DB | Fix | ViewChecksKeep | Kind | Expected | Finding |

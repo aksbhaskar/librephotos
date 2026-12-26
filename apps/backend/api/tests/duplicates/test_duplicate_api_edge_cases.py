@@ -11,7 +11,9 @@ Tests cover:
 
 import uuid
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from api.models.duplicate import Duplicate
@@ -726,6 +728,21 @@ class DuplicateStatsEdgeCasesTestCase(TestCase):
         # 4 unique photos are in duplicate groups (photos 0,1,2,3)
         self.assertEqual(response.data["photos_in_duplicates"], 4)
 
+    def test_stats_count_hidden_group_members_without_photo_metadata(self) -> None:
+        group = create_test_duplicate(owner=self.user)
+        group.photos.add(create_test_photo(owner=self.user, hidden=True))
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get("/api/duplicates/stats/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["photos_in_duplicates"], 1)
+        self.assertEqual(response.data["total_photos"], 0)
+        table = connection.ops.quote_name(group.photos.through._meta.db_table)
+        counts = [q["sql"] for q in queries if table in q["sql"]]
+        self.assertEqual(len(counts), 1)
+        self.assertNotIn(connection.ops.quote_name("clip_embeddings"), counts[0])
+
     def test_stats_other_users_not_included(self):
         """Test stats don't include other user's duplicates."""
         other_user = create_test_user()
@@ -744,3 +761,4 @@ class DuplicateStatsEdgeCasesTestCase(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["total_duplicates"], 0)
+        self.assertEqual(response.data["photos_in_duplicates"], 0)
