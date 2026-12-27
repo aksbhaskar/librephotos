@@ -27,6 +27,10 @@ On SQLite `select_for_update` does nothing, and the `BEGIN IMMEDIATE` of `atomic
 
 `DuplicateResolveView` takes `keep_photo_id` or `keep_photo_hash`. Exact copies share a hash, so by hash it takes the lowest-pk photo of the group that is out of the trash and not removed, and only when there is none one in the trash, which the resolve then refuses.
 
+## Group counts during review
+
+<Since version="1.9.0" /> The last query in `GET /api/duplicates/stats/` counts the owner's groups by type. The sum gives `total_duplicates`, including groups of an unfamiliar type. `by_type` lists only known types, with zero for each missing type. If a group is added or removed during the request, the earlier status counts can differ from this total until the next refresh.
+
 ## Tests
 
 - `api/tests/duplicates/test_resolve_keeps_a_copy.py`: resolving one after the other, the lock order, keeping by hash, the photo counts of the list and the detail.
