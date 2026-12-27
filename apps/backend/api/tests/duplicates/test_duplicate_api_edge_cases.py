@@ -11,7 +11,9 @@ Tests cover:
 
 import uuid
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from api.models.duplicate import Duplicate
@@ -647,6 +649,27 @@ class DuplicateStatsEdgeCasesTestCase(TestCase):
         self.assertEqual(response.data["total_duplicates"], 2)
         self.assertEqual(response.data["by_type"]["exact_copy"], 1)
         self.assertEqual(response.data["by_type"]["visual_duplicate"], 1)
+
+    def test_stats_include_unknown_groups_in_total_but_not_type_counts(self) -> None:
+        create_test_duplicate(
+            owner=self.user,
+            duplicate_type="future_type",
+            review_status=Duplicate.ReviewStatus.RESOLVED,
+            potential_savings=1024,
+        )
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get("/api/duplicates/stats/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["total_duplicates"], 1)
+        self.assertEqual(response.data["resolved_duplicates"], 1)
+        self.assertEqual(response.data["potential_savings_bytes"], 0)
+        self.assertEqual(
+            response.data["by_type"], {"exact_copy": 0, "visual_duplicate": 0}
+        )
+        table = connection.ops.quote_name(Duplicate._meta.db_table)
+        self.assertLessEqual(sum(table in query["sql"] for query in queries), 5)
 
     def test_stats_counts_by_status(self):
         """Test stats counts by review status."""

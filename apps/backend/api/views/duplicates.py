@@ -414,11 +414,6 @@ class DuplicateStatsView(APIView):
         user = request_user(request)
         duplicates = Duplicate.objects.owned_by(user)
 
-        # Count by type
-        by_type: dict[str, int] = {}
-        for dup_type in Duplicate.DuplicateType.values:
-            by_type[dup_type] = duplicates.filter(duplicate_type=dup_type).count()
-
         # Count by review status
         pending_count = duplicates.filter(
             review_status=Duplicate.ReviewStatus.PENDING
@@ -450,9 +445,16 @@ class DuplicateStatsView(APIView):
             Photo.objects.owned_by(user).filter(hidden=False, in_trashcan=False).count()
         )
 
+        type_counts: dict[str, int] = dict(
+            duplicates.values_list("duplicate_type").annotate(count=Count("*"))
+        )
+        by_type = {
+            kind: type_counts.get(kind, 0) for kind in Duplicate.DuplicateType.values
+        }
+
         return Response(
             {
-                "total_duplicates": duplicates.count(),
+                "total_duplicates": sum(type_counts.values()),
                 "pending_duplicates": pending_count,
                 "resolved_duplicates": resolved_count,
                 "dismissed_duplicates": dismissed_count,
