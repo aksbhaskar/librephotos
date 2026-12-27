@@ -167,6 +167,8 @@ Here you can find our API implemented. They are separated, similar to the models
 
 You have your python model and want to somehow convert that to JSON. That's what the serializer does!
 
+<Since version="1.9.0" /> `edits_for_history` in `api/serializers/photo_metadata.py` loads each edit and its editor's username in one query. The history endpoint pages that queryset. The photo's full metadata takes the first ten edits in the same order, newest first with descending edit ID breaking ties. Each response shows the username at the time of the edit query. A later rename appears on the next read.
+
 ### Services
 
 Not everything runs inside Django. The heavy machine-learning work lives in standalone HTTP processes (sidecars) that Django talks to over plain HTTP on localhost. Seven of them sit under `service/` — `thumbnail`, `face_recognition`, `image_captioning`, `exif`, `tags`, `ocr` and <Since version="1.9.0" /> `nature` — and `image_similarity/` is a separate top-level folder. Each builds its app with `service/_common.py` (`create_app`, the shared `/health` and `/unload-model`, `json_fields` for request parsing) on the small WSGI layer in `service/_web.py` (<Since version="1.7.0" /> up to 1.6.0 Flask: routes by path and method, a 308 to the slash form of a path, JSON bodies from dicts, error handlers, before and teardown hooks, and `app.test_client()` for tests) and is served by `service/_wsgi_server.py` (one thread, one request at a time, keep-alive) on a fixed port; the ports are defined in the `SERVICES` dict in `api/runtime/sidecars.py` (image_similarity 8002, thumbnail 8003, face_recognition 8005, image_captioning 8007, exif 8010, tags 8011, ocr 8012, nature 8013).

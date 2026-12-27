@@ -43,6 +43,7 @@ from api.serializers.photo_metadata import (
     PhotoMetadataSerializer,
     PhotoMetadataUpdateSerializer,
     RawMetadataSerializer,
+    edits_for_history,
 )
 from api.views.missing_file import missing_file
 
@@ -153,9 +154,7 @@ class PhotoMetadataViewSet(PaginatedViewMixin, ViewSet):
     def history(self, request: Request, photo_id: str) -> Response:
         """Get edit history for a photo."""
         photo = self._get_photo(request, photo_id)
-        # -id tiebreaks edits sharing a created_at so paging is stable; see
-        # MetadataEdit.Meta.
-        edits = MetadataEdit.objects.filter(photo=photo).order_by("-created_at", "-id")
+        edits = edits_for_history(photo)
 
         serializer = MetadataEditSerializer(self.paginate_queryset(edits), many=True)
         return self.get_paginated_response(serializer.data)
