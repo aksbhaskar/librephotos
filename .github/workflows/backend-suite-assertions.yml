@@ -1,0 +1,789 @@
+name: Check backend test behavior and timing
+on:
+  push:
+    branches: [experiment/backend-suite-assertions]
+permissions:
+  contents: read
+env:
+  PROFILE_BASE: 361d8a01a9f2222a945cc35a6e88281f49e778c2
+jobs:
+  django:
+    if: github.repository == 'aksbhaskar/librephotos' && github.actor == 'aksbhaskar'
+    name: django (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14.11"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 361d8a01a9f2222a945cc35a6e88281f49e778c2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        id: install
+        working-directory: apps/backend
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          bash scripts/setup_test_env.sh
+
+      - name: Repeat both stack modules ten times and challenge the assertions
+        id: burst
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: apps/backend
+        env:
+          BASE_DATA: ${{ runner.temp }}/burst-data
+          BASE_LOGS: ${{ runner.temp }}/burst-data/logs
+          NO_COVERAGE: '1'
+          SECRET_KEY: test-secret-key
+          DJANGO_SETTINGS_MODULE: librephotos.settings.test_sqlite
+        run: |
+          set -euo pipefail
+          . .venv/bin/activate
+          test "$(git rev-parse HEAD)" = "$PROFILE_BASE"
+          git diff --exit-code --quiet HEAD -- :/
+          mkdir -p "$BASE_LOGS" "$BASE_DATA/protected_media" "$BASE_DATA/data"
+          probe="$(mktemp -d "$RUNNER_TEMP/burst-proof.XXXXXX")"
+          export TMPDIR="$probe"
+          cat > "$probe/benchmark.py" <<'PY'
+          """Reproduce the two full burst test modules with an offline connection refusal."""
+          import contextlib
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import runpy
+          import sys
+          import tempfile
+          import time
+          import unittest
+          from unittest.mock import patch
+
+          BASE = "361d8a01a9f2222a945cc35a6e88281f49e778c2"
+          DISCOVERY = "3190fe9d2f99c77c3187c12c6c021ada3a3124f3c140fdd7fc5b595338a653f7"
+          ORIGINAL = {
+              "api/tests/duplicates/test_duplicate_and_stack_redetection.py": "0b0ef69ad74a1e39f4ef67a926d0d5a0604fc340",
+              "api/tests/stacks/test_burst_rules_engine.py": "f2453d59a339ba1ab773daa6d2afa7869f093279",
+              "api/runtime/sidecars.py": "1c6e2ef7e4b42836ec353f4578810bbd224ef6ac",
+              "api/stacks/detection.py": "1a42b8e54229b2d31ecd751a479fd1e7b9a2abc9",
+              "api/stacks/burst_rules.py": "3e3d605451e2ce7ed21881e34bf43bbc8ef38178",
+              "api/metadata/reader.py": "754832315fef191589294a1118aff008b774ffd1",
+              "api/models/photo_stack.py": "b94e32b6fc708b80ab3b765c99d0dfd85ec62b9e",
+              "api/models/user.py": "c5f41819109952861783ffc5e35db062690588e0",
+              "api/tests/utils.py": "41347ff36f4c92667419d79abfa3c833d064f620",
+              "api/tests/infra/test_sidecar_client.py": "06cb0e064de2598e6e98a4ac67ec5744275019ec",
+              "api/tests/metadata/test_metadata_reader_padding_and_retries.py": "7f172a21e262513dc3458c628d0cc7067c77659d",
+              "api/tests/stacks/test_burst_camera_tags.py": "92e004baf27416f2dade99fa692839839f9a17b7",
+              "api/tests/stacks/test_burst_filename_patterns.py": "3446b4d5a3bdfc58308ce76f881f83a2736477a5",
+              "api/tests/stacks/test_burst_detection.py": "b5aa32564d63af2d4a2285f74384380f66d7eab1",
+              "librephotos/settings/test_sqlite.py": "2b0fc57f6fb3f8c1b8ae77dae44ad5e2dca82188",
+              "manage.py": "9b5ff642213f2201cc31269b6c05735492e38d39"
+          }
+          REVISED = {
+              "api/tests/duplicates/test_duplicate_and_stack_redetection.py": "PENDING_REDETECTION",
+              "api/tests/stacks/test_burst_rules_engine.py": "PENDING_CREATION",
+          }
+          LABELS = (
+              "api.tests.duplicates.test_duplicate_and_stack_redetection",
+              "api.tests.stacks.test_burst_rules_engine",
+          )
+          TARGETS = {
+              LABELS[0] + ".BurstRedetectionTestCase.test_burst_redetection_no_duplicate_stacks": 6,
+              LABELS[0] + ".BurstRedetectionTestCase.test_redetection_adds_new_photos_to_existing_stack": 5,
+              LABELS[1] + ".BurstDetectionIntegrationTestCase.test_detect_burst_creates_stack": 4,
+          }
+          CONTROLS = ("none", "no-op", "drop-third", "block-fallback", "wrong-count")
+          THIRD = {"img_001_2.jpg", "burst_003.jpg", "img_002.jpg", "img_20151009_143426_burst3.jpg"}
+
+
+          def digest(data):
+              encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+              return hashlib.sha256(encoded).hexdigest()
+
+
+          def git_id(b):
+              return hashlib.sha1(b"blob " + str(len(b)).encode() + b"\0" + b).hexdigest()
+
+
+          def need(condition, reason):
+              if not condition:
+                  raise InvalidObservation(reason)
+
+
+          class InvalidObservation(Exception):
+              pass
+
+
+          def cause(exc):
+              """Only export exception categories and line numbers from known modules."""
+              kind = type(exc).__name__
+              result = {"type": kind if re.fullmatch("[A-Za-z0-9_]{1,70}", kind) else "Error"}
+              if isinstance(exc, InvalidObservation):
+                  result["reason"] = str(exc)
+              sites = []
+              trace = exc.__traceback__
+              while trace is not None:
+                  module = trace.tb_frame.f_globals.get("__name__", "")
+                  known = re.fullmatch(r"(?:api|urllib3|requests|django|librephotos|unittest)(?:\.[A-Za-z0-9_]+)*", module)
+                  if not known:
+                      module = "driver" if trace.tb_frame.f_code.co_filename == __file__ else "other"
+                  sites.append([module, trace.tb_lineno])
+                  trace = trace.tb_next
+              result["sites"] = sites[-5:]
+              return result
+
+
+          def verify_sources():
+              expected = dict(ORIGINAL)
+              if mode == "revised":
+                  need(set(REVISED) == {m.replace(".", "/") + ".py" for m in LABELS}, "editable files")
+                  for path, oid in REVISED.items():
+                      need(re.fullmatch("[a-f0-9]{40}", oid) and oid != ORIGINAL[path], "missing revised pin")
+                      expected[path] = oid
+              for index, (path, oid) in enumerate(expected.items()):
+                  src = root / path
+                  need(not src.is_symlink() and src.resolve().is_relative_to(root), "input location")
+                  need(git_id(src.read_bytes()) == oid, f"source pin {index}")
+              return expected
+
+
+          def memory():
+              values = {}
+              for line in Path("/proc/self/status").read_text().splitlines():
+                  if line.startswith(("VmRSS:", "VmHWM:")):
+                      label, amount, unit = line.split()
+                      need(unit == "kB", "memory unit")
+                      values[label[:-1]] = int(amount)
+              return values["VmRSS"], values["VmHWM"]
+
+          def read_cpu():
+              for line in Path("/proc/cpuinfo").read_text().splitlines():
+                  key, sep, value = line.partition(":")
+                  if sep and key.strip() in ("model name", "Processor"):
+                      return re.sub("[^a-zA-Z0-9 @().,+_-]", " ", value.strip())[:120]
+              return "unknown"
+
+
+          def audit(event, args):
+              if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr",
+                           "socket.getnameinfo", "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg"):
+                  frame = sys._getframe(1)
+                  probe = (
+                      info["phase"] == "import"
+                      and event == "socket.bind" and args[1] == ("::1", 0)
+                      and frame.f_globals.get("__name__") == "urllib3.util.connection"
+                      and frame.f_code.co_name == "_has_ipv6" and frame.f_lineno == 127
+                  )
+                  info["denied"].append({"phase": info["phase"], "event": event, "ipv6_probe": probe})
+                  raise PermissionError("Network disabled")
+
+
+          def ensure_blocked():
+              attempts = info["denied"]
+              need(len(attempts) <= 1 and all(v["ipv6_probe"] for v in attempts), "unexpected socket activity")
+
+
+          def setup_environment():
+              data = Path(os.environ["BASE_DATA"])
+              logs = Path(os.environ["BASE_LOGS"])
+              need(data == temp / "burst-data" and logs == data / "logs", "data paths")
+              need(data.resolve() == data and logs.resolve() == logs, "data aliases")
+              need(not root.is_relative_to(temp) and not temp.is_relative_to(root), "data under source")
+              settings = os.environ.get("DJANGO_SETTINGS_MODULE")
+              need(settings == "librephotos.settings.test_sqlite", "SQLite settings")
+              need(os.environ.get("NO_COVERAGE") == "1", "coverage enabled")
+              logs.mkdir(parents=True, exist_ok=True)
+              work = Path(tempfile.mkdtemp(prefix="measurement-", dir=data))
+              for key in ("TMPDIR", "TEMP", "TMP", "HOME", "XDG_CACHE_HOME", "MPLCONFIGDIR"):
+                  os.environ[key] = str(work)
+              tempfile.tempdir = str(work)
+              os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
+              os.environ["GIT_ALLOW_PROTOCOL"] = ""
+              os.environ["GIT_NO_LAZY_FETCH"] = "1"
+              os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+              os.environ["GIT_TERMINAL_PROMPT"] = "0"
+              os.environ.setdefault("SECRET_KEY", "test-only")
+              os.environ["OPENBLAS_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = "1"
+
+
+          def writes(event, args):
+              if event == "open":
+                  path, _, flags = args
+                  if isinstance(path, int) or not flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND):
+                      return
+                  target = Path(os.fsdecode(path)).resolve()
+                  if target != Path(os.devnull) and target != destination and not target.is_relative_to(temp / "burst-data"):
+                      info["denied_writes"] += 1
+                      raise PermissionError("Output outside scratch directory")
+
+
+          def mutate(ctx, which, row):
+              from api.stacks import detection
+
+              if which == "none":
+                  return
+              if which in ("no-op", "wrong-count"):
+                  detect = detection.detect_burst_sequences
+
+                  def return_zero(*args, **kwargs):
+                      if which == "wrong-count":
+                          detect(*args, **kwargs)
+                      row["injected"] += 1
+                      return 0
+
+                  # The first module imports the callable at module level. The other
+                  # imports it in the test body, after the local replacement is active.
+                  ctx.enter_context(patch.object(detection, "detect_burst_sequences", return_zero))
+                  ctx.enter_context(patch.object(sys.modules[LABELS[0]], "detect_burst_sequences", return_zero))
+              else:
+                  need(which in ("drop-third", "block-fallback"), "unknown mutation")
+                  first = detection._first_matching_rule
+
+                  def refuse_match(photo, rules, tags):
+                      # Simulate losing a frame or giving up on an EXIF read error.
+                      if which == "drop-third":
+                          suppress = Path(photo.main_file.path).name.lower() in THIRD
+                      else:
+                          suppress = not tags and row["translated"] > 0
+                      if suppress:
+                          row["injected"] += 1
+                          return None
+                      return first(photo, rules, tags)
+
+                  ctx.enter_context(patch.object(detection, "_first_matching_rule", refuse_match))
+
+
+          def instrument(ctx, diagnostic, row):
+              from urllib3.util import connection
+              from api.runtime import sidecars
+              from api.metadata import reader
+
+              need(sidecars.SIDECAR_HOST == "http://127.0.0.1" and sidecars.SERVICES["exif"] == 8010, "EXIF target")
+              need(sidecars.MAX_RETRIES == 2 and sidecars.RETRY_BACKOFF == 0.5, "retry settings")
+              original = reader.get_metadata
+              send = sidecars.post
+              sleep = sidecars._SidecarRetry._sleep_backoff
+
+              def metadata(*args, **kwargs):
+                  row["metadata"] += 1
+                  try:
+                      return original(*args, **kwargs)
+                  except reader.MetadataReadError:
+                      row["translated"] += 1
+                      raise
+
+              def post(service, path, **kwargs):
+                  need((service, path) == ("exif", "/get-tags"), "unexpected endpoint")
+                  row["requests"] += 1
+                  return send(service, path, **kwargs)
+
+              def refused(address, *args, **kwargs):
+                  need(address == ("127.0.0.1", 8010), "unexpected address")
+                  row["attempts"] += 1
+                  raise ConnectionRefusedError(111, "Offline test")
+
+              def backoff(retry):
+                  duration = retry.get_backoff_time()
+                  row["retries"] += 1
+                  row["requested_s"] += duration
+                  row["backoffs"] += int(duration > 0)
+                  if not diagnostic:
+                      start = time.perf_counter_ns()
+                      sleep(retry)
+                      row["wait_us"] += (time.perf_counter_ns() - start) // 1000
+
+              ctx.enter_context(patch.object(reader, "get_metadata", metadata))
+              ctx.enter_context(patch.object(sidecars, "post", post))
+              ctx.enter_context(patch.object(connection, "create_connection", refused))
+              ctx.enter_context(patch.object(sidecars._SidecarRetry, "_sleep_backoff", backoff))
+
+
+          class Trace(unittest.TextTestResult):
+              def startTest(self, test):
+                  super().startTest(test)
+                  self.ctx = contextlib.ExitStack()
+                  name = test.id()
+                  self.row = {"id": name, "status": "unset"}
+                  current["records"].append(self.row)
+                  if name in TARGETS:
+                      self.row.update(metadata=0, translated=0, requests=0, attempts=0, retries=0,
+                                      backoffs=0, requested_s=0.0, wait_us=0, injected=0)
+                      instrument(self.ctx, current["diagnostic"], self.row)
+                      mutate(self.ctx, current["mutation"], self.row)
+                  self.start = time.perf_counter_ns(), time.process_time_ns()
+
+              def stopTest(self, test):
+                  self.row.update(elapsed_us=(time.perf_counter_ns() - self.start[0]) // 1000,
+                                  cpu_us=(time.process_time_ns() - self.start[1]) // 1000)
+                  self.ctx.close()
+                  current["rss_sample_kib"] = max(current["rss_sample_kib"], memory()[0])
+                  super().stopTest(test)
+
+              def addSuccess(self, test):
+                  self.row["status"] = "pass"
+                  super().addSuccess(test)
+
+              def addFailure(self, test, err):
+                  self.row.update(status="failure", exception=cause(err[1]))
+                  super().addFailure(test, err)
+
+              def addError(self, test, err):
+                  current["issues"].append(cause(err[1]))
+                  super().addError(test, err)
+
+              def addSubTest(self, test, subtest, err):
+                  if err is not None:
+                      current["issues"].append(cause(err[1]))
+                  super().addSubTest(test, subtest, err)
+
+
+          def check_result(result, expected):
+              rows = current["records"]
+              diagnostic, mutation = current["diagnostic"], current["mutation"]
+              need([r["id"] for r in rows] == expected and len(rows) == result.testsRun, "case order or count")
+              need(not current["issues"] and not result.errors and not result.skipped, "error or skip")
+              need(not result.expectedFailures and not result.unexpectedSuccesses, "nonstandard outcome")
+              fail = mode == "revised" and mutation != "none"
+              need(result.wasSuccessful() == (not fail), "overall outcome")
+              need(len(result.failures) == (len(TARGETS) if fail else 0), "failure count")
+              seen = set()
+              for r in rows:
+                  need(r["status"] == ("failure" if fail else "pass"), "unexpected case result")
+                  if fail:
+                      need(r["exception"]["type"] == "AssertionError", "unexpected failure type")
+                  if r["id"] not in TARGETS:
+                      continue
+                  seen.add(r["id"])
+                  need(r["requests"] == r["translated"] == r["metadata"], "error translation")
+                  if mutation == "none":
+                      need(r["requests"] == TARGETS[r["id"]], "missing metadata lookup")
+                  if mutation == "no-op":
+                      need(r["requests"] == 0, "unexpected work by inert detector")
+                  need((r["injected"] > 0) == (mutation != "none"), "mutation missed")
+                  calls = r["requests"] if mode == "original" else 0
+                  need(r["attempts"] == 3 * calls and r["retries"] == 2 * calls, "retry behavior")
+                  need(r["backoffs"] == r["requested_s"] == calls, "backoff behavior")
+                  if not diagnostic and calls:
+                      need(r["wait_us"] >= 990_000 * calls, "backoff did not wait")
+                  else:
+                      need(r["wait_us"] == 0, "unexpected waits")
+              need(seen == set(TARGETS), "target cases")
+              ensure_blocked()
+
+
+          def sequence(suite):
+              for case in suite:
+                  if isinstance(case, unittest.TestSuite):
+                      yield from sequence(case)
+                  else:
+                      yield case.id()
+
+
+          def run_many(runner, suite, **kwargs):
+              global current
+              from django.db import connection
+
+              name = connection.settings_dict["NAME"]
+              need(connection.vendor == "sqlite" and (":memory:" in name or "mode=memory" in name), "database type")
+              need(not runner.parallel or runner.parallel == 1, "unexpected parallel test runner")
+              info["setup_ns"] = time.perf_counter_ns() - start
+              last_timed = None
+              plans = [(False, "none")] * 10 + [(True, which) for which in CONTROLS]
+              for pos, (diagnostic, which) in enumerate(plans, 1):
+                  info["phase"] = "mutation" if diagnostic else "measurement"
+                  if pos > 1:
+                      labels = list(TARGETS) if diagnostic else list(LABELS)
+                      suite = runner.build_suite(labels)
+                  ids = list(sequence(suite))
+                  if diagnostic:
+                      need(sorted(ids) == sorted(TARGETS), "control discovery")
+                  else:
+                      need(len(set(ids)) == len(ids) == 101 and digest(sorted(ids)) == DISCOVERY, "test discovery")
+                      need(info.setdefault("ordered_ids_sha256", digest(ids)) == digest(ids), "changed order")
+                  rss, high = memory()
+                  current = dict(position=pos, diagnostic=diagnostic, mutation=which,
+                                 rss_start_kib=rss, rss_sample_kib=rss, process_peak_start_kib=high,
+                                 records=[], issues=[])
+                  info["runs"].append(current)
+                  cpu = time.process_time_ns()
+                  wall = time.perf_counter_ns()
+                  result = standard(runner, suite, **kwargs)
+                  current["wall_ns"] = time.perf_counter_ns() - wall
+                  current["cpu_ns"] = time.process_time_ns() - cpu
+                  rss, high = memory()
+                  current.update(rss_end_kib=rss, rss_sample_kib=max(rss, current["rss_sample_kib"]),
+                                 process_peak_end_kib=high)
+                  check_result(result, ids)
+                  if not diagnostic:
+                      last_timed = result
+              # Every compared outcome has already been checked, including deliberate
+              # failures. Django uses the ordinary result for the management command.
+              need(last_timed is not None, "empty timing")
+              info["phase"] = "teardown"
+              return last_timed
+
+
+          def execute():
+              global start, standard
+              start = time.perf_counter_ns()
+              info["phase"] = "inputs"
+              need(sys.flags.isolated and sys.dont_write_bytecode and __debug__, "expected python -I -B")
+              need(sys.platform == "linux" and sys.version_info[:2] == (3, 14), "runner platform")
+              need(mode in ("original", "revised"), "mode")
+              setup_environment()
+              selected = verify_sources()
+              info.update(base=BASE, pins=selected, source_sha256=digest(selected), discovery_sha256=DISCOVERY,
+                          python=sys.version.split()[0], cpu_model=read_cpu(), logical_cpus=len(os.sched_getaffinity(0)))
+
+              info["phase"] = "import"
+              sys.addaudithook(audit)
+              sys.addaudithook(writes)
+              import requests
+              import urllib3
+              ensure_blocked()
+              info.update(requests=requests.__version__, urllib3=urllib3.__version__)
+              need(info["requests"] == "2.34.2" and info["urllib3"] == "2.8.0", "transport version")
+              info["phase"] = "setup"
+              sys.path.insert(0, str(root))
+              import django
+              from django.test.runner import DiscoverRunner
+
+              info["django"] = django.get_version()
+              need(info["django"] == "6.1.4", "Django version")
+              standard = DiscoverRunner.run_suite
+              sys.argv = ["manage.py", "test", *LABELS, "--verbosity=1", "--noinput"]
+              with patch.object(DiscoverRunner, "get_resultclass", lambda self: Trace), \
+                   patch.object(DiscoverRunner, "run_suite", run_many):
+                  runpy.run_path(str(root / "manage.py"), run_name="__main__")
+              info["harness_ns"] = time.perf_counter_ns() - start
+              info["phase"] = "post-check"
+              need(len(info["runs"]) == 15, "unfinished suite")
+              for label in LABELS:
+                  path = root / (label.replace(".", "/") + ".py")
+                  need(Path(sys.modules[label].__file__).resolve() == path, "test import")
+              need(verify_sources() == selected, "source changed")
+              ensure_blocked()
+              need(info["denied_writes"] == 0, "unexpected write")
+              info.update(phase="complete", passed=True)
+
+
+          def report():
+              global mode, root, temp, destination, info
+              mode = sys.argv[1] if len(sys.argv) == 2 and sys.argv[1] in ("original", "revised") else "invalid"
+              info = dict(schema=1, mode=mode, runs=[], denied=[], denied_writes=0, passed=False, phase="invocation")
+              destination = None
+              try:
+                  root = Path.cwd().resolve()
+                  temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+                  destination = temp / "burst.json"
+                  need(not destination.exists() and not destination.is_symlink(), "output exists")
+                  execute()
+              except BaseException as error:
+                  info["error"] = cause(error)
+              if destination is not None:
+                  with destination.open("x", encoding="utf8") as out:
+                      json.dump(info, out, sort_keys=True, separators=(",", ":"))
+                      out.write("\n")
+              return {k: info[k] for k in ("mode", "passed", "phase", "error") if k in info}
+
+
+          if __name__ == "__main__":
+              # Keep framework output and tracebacks out of logs. Only structured checks
+              # and a concise failure location go to the workflow console.
+              output = os.dup(1)
+              with open(os.devnull, "w", encoding="utf8") as sink:
+                  os.dup2(sink.fileno(), 1)
+                  os.dup2(sink.fileno(), 2)
+              try:
+                  status = report()
+              except BaseException as error:
+                  status = {"passed": False, "phase": "report", "error": cause(error)}
+              os.write(output, (json.dumps(status, sort_keys=True) + "\n").encode())
+              os.close(output)
+              raise SystemExit(0 if status["passed"] else 1)
+          PY
+          python -I -B "$probe/benchmark.py" original
+          git diff --exit-code --quiet HEAD -- :/
+
+      - name: Compare source scans in four pairs of fresh Python processes
+        id: scan
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: apps/backend
+        env:
+          BASE_DATA: ${{ runner.temp }}/scan-data
+          BASE_LOGS: ${{ runner.temp }}/scan-data/logs
+          NO_COVERAGE: '1'
+          SECRET_KEY: test-secret-key
+          DJANGO_SETTINGS_MODULE: librephotos.settings.test_sqlite
+        run: |
+          set -euo pipefail
+          . .venv/bin/activate
+          test "$(git rev-parse HEAD)" = "$PROFILE_BASE"
+          git diff --exit-code --quiet HEAD -- :/
+          mkdir -p "$BASE_LOGS" "$BASE_DATA/protected_media" "$BASE_DATA/data"
+          probe="$(mktemp -d "$RUNNER_TEMP/scan-proof.XXXXXX")"
+          export TMPDIR="$probe"
+          original=api/tests/infra/test_environment_variables_documented.py
+          test "$(git hash-object "$original")" = 108553f68a5708b4955a4524a9b56c7f85e12f5f
+          cp "$original" "$probe/proposed.py"
+          (
+            cd "$probe"
+            git apply --unidiff-zero - <<'PATCH'
+          --- a/proposed.py
+          +++ b/proposed.py
+          @@ -278,3 +278,3 @@
+          -def all_read_names() -> dict[str, set[str]]:
+          -    """Every name the backend, its entrypoints or the k8s config reads or sets, with where."""
+          -    names, _ = backend_reads()
+          +def all_read_names() -> tuple[dict[str, set[str]], list[str]]:
+          +    """Names from Python and deployment files, plus unresolved Python reads."""
+          +    names, unresolved = backend_reads()
+          @@ -285,1 +285,1 @@
+          -    return merged
+          +    return merged, unresolved
+          @@ -371,9 +371,9 @@
+          -    def setUp(self):
+          -        super().setUp()
+          -        self.page = ENV_PAGE.read_text(encoding="utf-8")
+          -        self.reads = all_read_names()
+          -
+          -    def test_python_reads_are_all_literal(self):
+          -        """A name built at run time cannot be checked; read it with a literal or a constant."""
+          -        _, unresolved = backend_reads()
+          -        self.assertEqual([], unresolved)
+          +    @classmethod
+          +    def setUpClass(cls) -> None:
+          +        super().setUpClass()
+          +        cls.page = ENV_PAGE.read_text(encoding="utf-8")
+          +        cls.reads, cls.unresolved = all_read_names()
+          +
+          +    def test_python_reads_are_all_literal(self):
+          +        """A name built at run time cannot be checked; read it with a literal or a constant."""
+          +        self.assertEqual([], self.unresolved)
+          PATCH
+          )
+          echo "ed57b226f88262915a53708ac30caefdfb317163e1d6088bbd70a481592eecd5  $probe/proposed.py" | sha256sum -c -
+          cat > "$probe/measure.py" <<'PY'
+          """Measure the complete environment guard on one pinned checkout, without changing it."""
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import runpy
+          import subprocess
+          import sys
+          import time
+
+          HERE = Path(__file__).resolve().parent
+          BASE = "361d8a01a9f2222a945cc35a6e88281f49e778c2"
+          BACKEND = Path.cwd().resolve()
+          ROOT = BACKEND.parent.parent
+          LABEL = "api.tests.infra.test_environment_variables_documented"
+          MODULE = BACKEND / (LABEL.replace(".", "/") + ".py")
+          FILES = {"original": MODULE, "shared": HERE / "proposed.py", "helper": MODULE.with_name("deploy_files.py")}
+          HASHES = {
+              "original": "1b5f7b1dfcd5a52674b4a1474d1f5dba7d96c37eaced4c2045971d5a92b0e44c",
+              "shared": "ed57b226f88262915a53708ac30caefdfb317163e1d6088bbd70a481592eecd5",
+              "helper": "9625364ac18668484f33dff0e019562d29ffbdee6777c4cb36075e059be0c104",
+          }
+          INPUTS = "b12cdd4b73386ed92c341c28ad6e72cbb5bb30e0ca05cff2db9c65c34423bc9e"
+          CASES = "5bd341a5b142bfea6ed97c434053f10a14b206d71813ac1c9559fda9586c56e7"
+          PLANTED = ["test_every_variable_read_is_documented_or_internal", "test_python_reads_are_all_literal"]
+
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+
+          def digest(data):
+              return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+          def verify():
+              def git(*args):
+                  return subprocess.check_output(
+                      ["git", "--no-lazy-fetch", *args], cwd=ROOT, stderr=subprocess.DEVNULL, timeout=20
+                  )
+
+              require(git("rev-parse", "HEAD").decode().strip() == BASE, "Unexpected source revision")
+              git("diff", "--quiet", "--no-ext-diff", "HEAD", "--")
+              git("diff", "--cached", "--quiet", "HEAD", "--")
+              require({k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in FILES.items()} == HASHES,
+                      "Unexpected module contents")
+              paths = []
+              for current, dirs, files in os.walk(BACKEND):
+                  dirs[:] = [d for d in dirs if not d.startswith(".") and d not in
+                             {"tests", "migrations", "__pycache__", "node_modules"}]
+                  paths.extend(Path(current) / f for f in files if f.endswith(".py") and f != "tests.py")
+              paths.remove(BACKEND / "librephotos/env.py")
+              require(len(paths) == 665, "Unexpected Python input count")
+              for mask in ["deploy/docker/**/entrypoint*.sh", "deploy/k8s/config/*.env", "deploy/compose/*.yml",
+                           "deploy/compose/librephotos.env", "apps/docs/docs/installation/environment-variables.md"]:
+                  paths.extend(ROOT.glob(mask))
+              objects = {}
+              for path in paths:
+                  data = path.read_bytes()
+                  header = b"blob " + str(len(data)).encode() + b"\0"
+                  objects[path.relative_to(ROOT).as_posix()] = hashlib.sha1(header + data).hexdigest()
+              require(len(objects) == 675 and digest(objects) == INPUTS, "Source inputs changed")
+              return digest(objects)
+
+
+          class ModuleUnderTest:
+              """Load either version at the original package path. Count whole scans separately."""
+              def __init__(self, variant, plant):
+                  self.source = FILES[variant].read_bytes()
+                  require(hashlib.sha256(self.source).hexdigest() == HASHES[variant], "Module mismatch")
+                  self.plant = plant
+                  self.scans = dict(backend_reads=0, entrypoint_reads=0, k8s_names=0, injected=0)
+                  self.fingerprints = {}
+
+              def find_spec(self, fullname, path, target=None):
+                  if fullname == LABEL:
+                      return importlib.util.spec_from_file_location(fullname, MODULE, loader=self)
+
+              def create_module(self, spec):
+                  return None
+
+              def exec_module(self, module):
+                  exec(compile(self.source, str(MODULE), "exec"), module.__dict__)
+                  require(module.BACKEND_ROOT == BACKEND and Path(module.__file__) == MODULE,
+                          "Wrong scanner path")
+                  if self.plant:
+                      read = module.python_env_reads
+
+                      def planted(source, where):
+                          if where == "manage.py":
+                              self.scans["injected"] += 1
+                              source += '\nos.getenv(variable)\nos.getenv("UNDECLARED_EXAMPLE_INPUT")\n'
+                          return read(source, where)
+
+                      module.python_env_reads = planted
+                  for key in ["backend_reads", "entrypoint_reads", "k8s_names"]:
+                      fn = getattr(module, key)
+
+                      def count(fn=fn, key=key):
+                          self.scans[key] += 1
+                          data = fn()
+                          if not self.plant and key in self.fingerprints:
+                              return data
+                          names, unresolved = data if key == "backend_reads" else (data, [])
+                          fingerprint = digest([{k: sorted(v) for k, v in names.items()}, sorted(unresolved)])
+                          require(self.fingerprints.setdefault(key, fingerprint) == fingerprint, "Inconsistent reads")
+                          return data
+
+                      setattr(module, key, count)
+
+
+          def trial(variant, plant):
+              sys.path.insert(0, str(BACKEND))
+              import django
+              from django.test.runner import DiscoverRunner
+              from django.test.utils import iter_test_cases
+
+              target = ModuleUnderTest(variant, plant)
+              sys.meta_path.insert(0, target)
+              result = {}
+              original = DiscoverRunner.run_suite
+
+              def timed(self, suite, **kwargs):
+                  ids = sorted(test.id() for test in iter_test_cases(suite))
+                  require(not result and digest(ids) == CASES, "Discovery changed")
+                  wall, cpu = time.perf_counter(), time.process_time()
+                  report = original(self, suite, **kwargs)
+                  result.update(suite_s=time.perf_counter() - wall, suite_cpu_s=time.process_time() - cpu,
+                                tests=report.testsRun, discovered=digest(ids), skipped=len(report.skipped),
+                                failures=sorted(t.id().rsplit(".", 1)[1] for t, _ in report.failures))
+                  require(not (report.errors or report.expectedFailures or report.unexpectedSuccesses),
+                          "Unexpected Django outcome")
+                  return report
+
+              DiscoverRunner.run_suite = timed
+              sys.argv = ["manage.py", "test", LABEL, "--noinput", "--parallel=1", "-v", "0"]
+              status = 0
+              try:
+                  runpy.run_path(str(BACKEND / "manage.py"), run_name="__main__")
+              except SystemExit as stop:
+                  status = stop.code or 0
+              require(status == int(plant) and result["tests"] == 19 and not result["skipped"]
+                      and result["failures"] == (PLANTED if plant else []), "Test outcomes changed")
+              scans, deploy = (8, 7) if variant == "original" else (1, 1)
+              require(target.scans == dict(backend_reads=scans, entrypoint_reads=deploy, k8s_names=deploy,
+                                           injected=scans if plant else 0), "Unexpected scan counts")
+              result.update(variant=variant, status=status, django=django.get_version(), scans=target.scans,
+                            catalogue=digest(target.fingerprints))
+              print("\nRESULT " + json.dumps(result), flush=True)
+
+
+          def measure():
+              import resource
+
+              def cpu():
+                  usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+                  return usage.ru_utime + usage.ru_stime
+
+              out = Path(os.environ["RUNNER_TEMP"]) / "scan.json"
+              require(not out.exists(), "Prior output exists")
+              before = verify()
+              rows = []
+              for pair in range(5):
+                  order = ["original", "shared"]
+                  if pair in {2, 4}:
+                      order.reverse()
+                  for variant in order:
+                      begin, start = time.perf_counter(), cpu()
+                      proc = subprocess.run(
+                          [sys.executable, "-I", "-B", str(Path(__file__).resolve()), variant, str(pair)],
+                          capture_output=True, timeout=150,
+                      )
+                      elapsed, used = time.perf_counter() - begin, cpu() - start
+                      records = [s[7:] for s in proc.stdout.splitlines() if s.startswith(b"RESULT ")]
+                      require(not proc.returncode and len(records) == 1, f"{variant} failed at pair {pair}")
+                      row = json.loads(records[0])
+                      require(row["variant"] == variant, "Wrong module loaded")
+                      rows.append(dict(pair=pair, wall_s=elapsed, cpu_s=used, **row))
+                  require(rows[-2]["catalogue"] == rows[-1]["catalogue"], "Catalogue differs across variants")
+              require(len({r["catalogue"] for r in rows[2:]}) == 1 and
+                      rows[0]["catalogue"] != rows[2]["catalogue"], "Unexpected control catalogue")
+              report = dict(base=BASE, files=HASHES, python=sys.version.split()[0], before=before,
+                            after=verify(), measure_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                            rows=rows)
+              with out.open("x", encoding="utf8") as stream:
+                  json.dump(report, stream, indent=2, sort_keys=True)
+                  stream.write("\n")
+
+
+          if __name__ == "__main__":
+              try:
+                  require(sys.flags.isolated and sys.dont_write_bytecode and sys.version_info[:2] == (3, 14)
+                          and os.getenv("DJANGO_SETTINGS_MODULE") == "librephotos.settings.test_sqlite"
+                          and os.getenv("NO_COVERAGE") == "1", "Unexpected test configuration")
+                  if len(sys.argv) == 1:
+                      measure()
+                  else:
+                      trial(sys.argv[1], sys.argv[2] == "0")
+              except Exception as error:
+                  raise SystemExit(f"Measurement stopped ({type(error).__name__})") from None
+          PY
+          python -I -B "$probe/measure.py"
+          git diff --exit-code --quiet HEAD -- :/
+
+      - name: Save test measurements
+        if: ${{ !cancelled() && (steps.burst.outcome == 'success' || steps.scan.outcome == 'success') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backend-suite-assertions
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/burst.json
+            ${{ runner.temp }}/scan.json
