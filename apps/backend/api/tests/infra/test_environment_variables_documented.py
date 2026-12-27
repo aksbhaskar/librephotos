@@ -276,7 +276,7 @@ def table_names(page: str) -> set[str]:
 
 
 def all_read_names() -> tuple[dict[str, set[str]], list[str]]:
-    """Names from Python and deployment files, plus unresolved Python reads."""
+    """Every name the backend, its entrypoints or the k8s config reads or sets, with where."""
     names, unresolved = backend_reads()
     merged = {name: set(where) for name, where in names.items()}
     for source in (entrypoint_reads(), k8s_names()):
