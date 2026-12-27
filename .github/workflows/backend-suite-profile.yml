@@ -1,0 +1,384 @@
+name: Profile the serial backend suite
+on:
+  push:
+    branches: [experiment/backend-suite-profile]
+permissions:
+  contents: read
+env:
+  PROFILE_BASE: 361d8a01a9f2222a945cc35a6e88281f49e778c2
+jobs:
+  django:
+    if: github.repository == 'aksbhaskar/librephotos' && github.actor == 'aksbhaskar'
+    name: django (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 361d8a01a9f2222a945cc35a6e88281f49e778c2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        id: install
+        working-directory: apps/backend
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          bash scripts/setup_test_env.sh
+
+      - name: ffmpeg comes from the wheel, not the runner
+        working-directory: apps/backend
+        run: |
+          sudo apt-get remove -y ffmpeg >/dev/null 2>&1 || true
+          sudo rm -f /usr/bin/ffmpeg /usr/bin/ffprobe
+          . .venv/bin/activate
+          python - <<'PY'
+          import shutil, subprocess
+          print("ffmpeg:", shutil.which("ffmpeg"), "ffprobe:", shutil.which("ffprobe"))
+          assert "ffmpeg_bin" in (shutil.which("ffmpeg") or ""), "ffmpeg not from the wheel"
+          subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=64x64:rate=5", "-c:v", "libx264", "-y", "/tmp/wheel-smoke.mp4"], check=True)
+          out = subprocess.run(["ffprobe", "-hide_banner", "-v", "error", "-show_entries", "stream=codec_name", "-of", "default=nw=1", "/tmp/wheel-smoke.mp4"], check=True, capture_output=True, text=True).stdout
+          assert "codec_name=h264" in out, out
+          PY
+
+      - name: Django system checks
+        working-directory: apps/backend
+        env:
+          BASE_LOGS: /tmp/librephotos/logs
+          BASE_DATA: /tmp/librephotos
+          SECRET_KEY: test-secret-key
+          DJANGO_SETTINGS_MODULE: librephotos.settings.test_sqlite
+        run: |
+          . .venv/bin/activate
+          python manage.py check --fail-level WARNING
+
+      - name: OpenAPI schema is current (openapi.json, openapi-baseline.txt)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.python == '3.14' }}
+        working-directory: apps/backend
+        run: |
+          . .venv/bin/activate
+          python scripts/openapi_schema.py --check
+
+      - name: Profile the full serial test suite
+        id: suite
+        working-directory: apps/backend
+        env:
+          BASE_LOGS: /tmp/librephotos/logs
+          BASE_DATA: /tmp/librephotos
+          SECRET_KEY: test-secret-key
+          DJANGO_SETTINGS_MODULE: librephotos.settings.test_sqlite
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          . .venv/bin/activate
+          if [ "$PYTHON_VERSION" != "3.14" ]; then export NO_COVERAGE=1; fi
+          set -eu
+          test "$(git rev-parse HEAD)" = "$PROFILE_BASE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          PROBE_DIR="$RUNNER_TEMP/backend-measurements"
+          export PROFILE_DIR="$RUNNER_TEMP/backend-results"
+          mkdir -m 700 "$PROBE_DIR" "$PROFILE_DIR"
+          cat > "$PROBE_DIR/backend_profile.py" <<'END_PROBE'
+          """Measure the serial suite with Django's usual discovery and database setup."""
+          import hashlib
+          import json
+          import os
+          import unittest
+          from collections import Counter
+          from pathlib import Path
+          from time import perf_counter_ns as wall
+          from time import process_time_ns as cpu
+
+          from django.test.runner import DiscoverRunner
+          from django.test.utils import iter_test_cases
+
+          phases = {}
+          fixtures = []
+          tests = []
+          discovery = []
+
+
+          def stamp():
+              return wall(), cpu()
+
+
+          def elapsed(start):
+              return [(x - y) // 1000 for x, y in zip(stamp(), start, strict=True)]
+
+
+          def phase(method):
+              def record(*args, **kwargs):
+                  start = stamp()
+                  try:
+                      return method(*args, **kwargs)
+                  finally:
+                      phases[method.__name__] = elapsed(start)
+
+              return record
+
+
+          def label(cls):
+              return cls.__module__ + "." + cls.__qualname__
+
+
+          class Fixtures(unittest.TestSuite):
+              def _handleClassSetUp(self, test, result):
+                  if test.__class__ is result._previousTestClass:
+                      return super()._handleClassSetUp(test, result)
+                  start = stamp()
+                  try:
+                      return super()._handleClassSetUp(test, result)
+                  finally:
+                      fixtures.append(["class_setup", label(test.__class__), *elapsed(start)])
+
+              def _tearDownPreviousClass(self, test, result):
+                  prev = result._previousTestClass
+                  if not prev or (test is not None and test.__class__ is prev):
+                      return super()._tearDownPreviousClass(test, result)
+                  start = stamp()
+                  try:
+                      return super()._tearDownPreviousClass(test, result)
+                  finally:
+                      fixtures.append(["class_teardown", label(prev), *elapsed(start)])
+
+              def _handleModuleFixture(self, test, result):
+                  prev = self._get_previous_module(result)
+                  module = test.__class__.__module__
+                  if module == prev:
+                      return super()._handleModuleFixture(test, result)
+                  start = stamp()
+                  try:
+                      return super()._handleModuleFixture(test, result)
+                  finally:
+                      fixtures.append(["module_transition", module, *elapsed(start)])
+
+
+          class Outcomes(unittest.TextTestResult):
+              def startTest(self, test):
+                  super().startTest(test)
+                  self.begin = stamp()
+                  self.status = "unknown"
+
+              def stopTest(self, test):
+                  tests.append([test.id(), self.status, *elapsed(self.begin)])
+                  super().stopTest(test)
+
+              def addSuccess(self, test):
+                  self.status = "passed"
+                  super().addSuccess(test)
+
+              def addSkip(self, test, reason):
+                  self.status = "skipped"
+                  super().addSkip(test, reason)
+
+              def addExpectedFailure(self, test, err):
+                  self.status = "expected_failure"
+                  super().addExpectedFailure(test, err)
+
+
+          class ProfileRunner(DiscoverRunner):
+              test_suite = Fixtures
+              setup_test_environment = phase(DiscoverRunner.setup_test_environment)
+              setup_databases = phase(DiscoverRunner.setup_databases)
+              run_checks = phase(DiscoverRunner.run_checks)
+              run_suite = phase(DiscoverRunner.run_suite)
+              teardown_databases = phase(DiscoverRunner.teardown_databases)
+              teardown_test_environment = phase(DiscoverRunner.teardown_test_environment)
+
+              def get_resultclass(self):
+                  if super().get_resultclass() is not None:
+                      raise RuntimeError("A custom result class is already active.")
+                  return Outcomes
+
+              @phase
+              def build_suite(self, *args, **kwargs):
+                  if self.parallel > 1 or DiscoverRunner.test_suite is not unittest.TestSuite:
+                      raise RuntimeError("Expected the standard serial runner.")
+                  suite = super().build_suite(*args, **kwargs)
+                  for case in iter_test_cases(suite):
+                      discovery.append([case.id(), label(case.__class__)])
+                  return suite
+
+              def suite_result(self, suite, result, **kwargs):
+                  failures = super().suite_result(suite, result, **kwargs)
+                  if failures or not result.wasSuccessful():
+                      return failures or 1
+                  expected = Counter(k for k, _ in discovery)
+                  started = Counter(row[0] for row in tests)
+                  if not tests or sum(started.values()) != result.testsRun or started - expected:
+                      raise RuntimeError("Inconsistent discovery and execution counts.")
+                  events = [
+                      [case.id(), hashlib.sha256(str(reason).encode()).hexdigest()]
+                      for case, reason in result.skipped
+                  ]
+                  if any(t[1] == "unknown" for t in tests):
+                      raise RuntimeError("Unrecorded test outcome.")
+                  skipped = {name for name, _ in events}
+                  for key, cls in discovery:
+                      if expected[key] != started[key] and not (
+                          f"setUpClass ({cls})" in skipped or f"setUpModule ({cls.rsplit('.', 1)[0]})" in skipped
+                      ):
+                          raise RuntimeError(f"Discovered case missing from execution: {key}")
+                  output = {
+                      "units": "microseconds, wall then process CPU",
+                      "phases": phases,
+                      "discovery": discovery,
+                      "tests": tests,
+                      "events": events,
+                      "fixtures": fixtures,
+                      "counts": {
+                          "discovered": len(discovery),
+                          "ran": result.testsRun,
+                          "skips": len(result.skipped),
+                          "expected_failures": len(result.expectedFailures),
+                      },
+                  }
+                  with (Path(os.environ["PROFILE_DIR"]) / "tests.json").open("x", encoding="utf8") as f:
+                      json.dump(output, f, separators=(",", ":"))
+                  print("Suite counts", output["counts"], "Phase timings", phases, flush=True)
+                  return failures
+          END_PROBE
+          cat > "$PROBE_DIR/measure.py" <<'END_PROBE'
+          """Run the profiled command unchanged apart from timing and result recording."""
+          import json
+          import os
+          import resource
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          out = Path(os.environ["PROFILE_DIR"])
+          assert sys.version_info[:2] == (3, 14)
+          assert os.environ["DJANGO_SETTINGS_MODULE"] == "librephotos.settings.test_sqlite"
+          assert "NO_COVERAGE" not in os.environ and "COVERAGE_FILE" not in os.environ
+          assert not Path(".coverage").exists() and not (out / "tests.json").exists()
+          args = [
+              sys.executable,
+              "manage.py",
+              "test",
+              "api.tests",
+              "nextcloud",
+              "--timing",
+              "--durations",
+              "0",
+              "--testrunner",
+              "backend_profile.ProfileRunner",
+          ]
+          env = os.environ.copy()
+          env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(Path(__file__).parent), env.get("PYTHONPATH"))))
+          t = time.perf_counter()
+          status = subprocess.run(args, env=env).returncode
+          elapsed = time.perf_counter() - t
+          usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+          if status:
+              sys.exit(status)
+
+          if not Path(".coverage").is_file() or Path(".coverage").stat().st_size < 100:
+              raise RuntimeError("No usable coverage file.")
+          summary = json.loads((out / "tests.json").read_bytes())
+          if summary["counts"]["ran"] < 1000 or not all(
+              any(case[1].startswith(prefix) for case in summary["discovery"]) for prefix in ("api.tests.", "nextcloud.")
+          ):
+              raise RuntimeError("Missing backend test discovery.")
+          stats = dict(
+              elapsed_seconds=elapsed,
+              user_seconds=usage.ru_utime,
+              system_seconds=usage.ru_stime,
+              max_child_rss_kib=usage.ru_maxrss,
+              cpus=len(os.sched_getaffinity(0)),
+              memory_bytes=os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"),
+              python=sys.version.split()[0],
+              base=os.environ["PROFILE_BASE"],
+              run=os.environ["GITHUB_RUN_ID"],
+          )
+          print("Command measurements", stats)
+          with (out / "run.json").open("x", encoding="utf8") as f:
+              json.dump(stats, f)
+          END_PROBE
+          cat > "$PROBE_DIR/snapshot.py" <<'END_PROBE'
+          """Export covered lines and arcs from the same data file that passed the gate."""
+          import json
+          import os
+          from pathlib import Path
+
+          from coverage import Coverage
+
+          root = Path.cwd().resolve()
+          out = Path(os.environ["PROFILE_DIR"])
+          cov = Coverage()
+          cov.load()
+          data = cov.get_data()
+          if not data.has_arcs() or cov.get_option("report:fail_under") != 91:
+              raise RuntimeError("Lost branch data or the 91 percent gate.")
+          sources = set(cov.get_option("run:source"))
+          rows = {}
+          for name in sorted(data.measured_files()):
+              rel = Path(name).resolve().relative_to(root)
+              if rel.parts[0] not in sources or rel.suffix != ".py":
+                  raise RuntimeError("Unexpected coverage path.")
+              _, statements, excluded, missing, _ = cov.analysis2(name)
+              rows[rel.as_posix()] = dict(
+                  executed=sorted(data.lines(name) or []),
+                  statements=statements,
+                  excluded=excluded,
+                  missing=missing,
+                  arcs=sorted(data.arcs(name) or []),
+              )
+          totals = {key: sum(len(row[key]) for row in rows.values()) for key in ("executed", "statements", "missing", "arcs")}
+          if not rows or not totals["arcs"] or not totals["statements"]:
+              raise RuntimeError("Empty coverage snapshot.")
+          with (out / "coverage.json").open("x", encoding="utf8") as f:
+              json.dump(rows, f, separators=(",", ":"))
+          print("Coverage snapshot", len(rows), "files", totals)
+          END_PROBE
+          python "$PROBE_DIR/measure.py"
+
+      - name: Coverage gate (fail_under in apps/backend/.coveragerc)
+        if: ${{ matrix.python == '3.14' }}
+        working-directory: apps/backend
+        run: |
+          . .venv/bin/activate
+          coverage report
+
+      - name: Type check (no new errors vs mypy-baseline.txt)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.python == '3.14' }}
+        working-directory: apps/backend
+        env:
+          BASE_LOGS: /tmp/librephotos/logs
+          BASE_DATA: /tmp/librephotos
+          SECRET_KEY: test-secret-key
+        run: |
+          . .venv/bin/activate
+          BASE=""
+          if [ -n "$GITHUB_BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF"
+            BASE="--base-ref origin/$GITHUB_BASE_REF"
+          fi
+          python scripts/typecheck.py $BASE
+      - name: Export branch and line coverage
+        working-directory: apps/backend
+        run: |
+          . .venv/bin/activate
+          export PROFILE_DIR="$RUNNER_TEMP/backend-results"
+          python "$RUNNER_TEMP/backend-measurements/snapshot.py"
+          test -s "$PROFILE_DIR/run.json"
+          test -s "$PROFILE_DIR/tests.json"
+          test -s "$PROFILE_DIR/coverage.json"
+
+      - name: Upload measurements
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backend-suite-profile
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/backend-results/run.json
+            ${{ runner.temp }}/backend-results/tests.json
+            ${{ runner.temp }}/backend-results/coverage.json
