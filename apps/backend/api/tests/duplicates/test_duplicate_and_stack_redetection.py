@@ -15,7 +15,9 @@ This module tests idempotency for:
 """
 
 import uuid
+from unittest.mock import patch
 
+import requests
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
@@ -166,77 +168,40 @@ class BurstRedetectionTestCase(TestCase):
 
     def setUp(self):
         self.user = create_test_user()
+        self.start = timezone.now()
+
+    def _frame(self, number):
+        path = f"/photos/IMG_20151009_143426_BURST{number}.jpg"
+        return create_test_photo(
+            owner=self.user,
+            main_file=create_test_file(path, self.user),
+            exif_timestamp=self.start + timezone.timedelta(milliseconds=100 * number),
+        )
+
+    def _assert_burst(self, photos):
+        with patch(
+            "api.runtime.sidecars.http.post", side_effect=requests.ConnectionError
+        ) as post:
+            self.assertEqual(detect_burst_sequences(self.user), 1)
+        post.assert_called()
+        stack = PhotoStack.objects.get(
+            owner=self.user, stack_type=PhotoStack.StackType.BURST_SEQUENCE
+        )
+        self.assertCountEqual(
+            stack.photos.values_list("pk", flat=True), [photo.pk for photo in photos]
+        )
 
     def test_burst_redetection_no_duplicate_stacks(self):
-        """Test that running burst detection twice doesn't create duplicate stacks."""
-        # Create photos that look like a burst
-        base_time = timezone.now()
-        photos = []
-        for i in range(3):
-            photo = create_test_photo(owner=self.user)
-            photo.exif_timestamp = base_time + timezone.timedelta(milliseconds=100 * i)
-            photo.main_file.path = f"/photos/IMG_001_{i}.JPG"
-            photo.main_file.save()
-            photo.save()
-            photos.append(photo)
-
-        # First detection
-        detect_burst_sequences(self.user)
-        initial_stacks = PhotoStack.objects.filter(
-            owner=self.user, stack_type=PhotoStack.StackType.BURST_SEQUENCE
-        ).count()
-
-        # Second detection
-        detect_burst_sequences(self.user)
-        final_stacks = PhotoStack.objects.filter(
-            owner=self.user, stack_type=PhotoStack.StackType.BURST_SEQUENCE
-        ).count()
-
-        # Should have same number of stacks
-        self.assertEqual(initial_stacks, final_stacks)
+        photos = [self._frame(i) for i in range(1, 4)]
+        for _ in range(2):
+            self._assert_burst(photos)
 
     def test_redetection_adds_new_photos_to_existing_stack(self):
-        """Test that new photos are added to existing stacks."""
-        # Create initial burst pair
-        base_time = timezone.now()
+        photos = [self._frame(1), self._frame(2)]
+        self._assert_burst(photos)
 
-        photo1 = create_test_photo(owner=self.user)
-        photo1.exif_timestamp = base_time
-        photo1.main_file.path = "/photos/burst_001.jpg"
-        photo1.main_file.save()
-        photo1.save()
-
-        photo2 = create_test_photo(owner=self.user)
-        photo2.exif_timestamp = base_time + timezone.timedelta(milliseconds=100)
-        photo2.main_file.path = "/photos/burst_002.jpg"
-        photo2.main_file.save()
-        photo2.save()
-
-        # First detection
-        detect_burst_sequences(self.user)
-        _initial_stacks = list(
-            PhotoStack.objects.filter(
-                owner=self.user, stack_type=PhotoStack.StackType.BURST_SEQUENCE
-            )
-        )
-
-        # Add a third photo to the burst
-        photo3 = create_test_photo(owner=self.user)
-        photo3.exif_timestamp = base_time + timezone.timedelta(milliseconds=200)
-        photo3.main_file.path = "/photos/burst_003.jpg"
-        photo3.main_file.save()
-        photo3.save()
-
-        # Second detection should add to existing stack
-        detect_burst_sequences(self.user)
-        _final_stacks = list(
-            PhotoStack.objects.filter(
-                owner=self.user, stack_type=PhotoStack.StackType.BURST_SEQUENCE
-            )
-        )
-
-        # Stack count may vary based on implementation
-        # The key is no duplicate photos in stacks
+        photos.append(self._frame(3))
+        self._assert_burst(photos)
 
 
 class APIRedetectionTestCase(APITestCase):

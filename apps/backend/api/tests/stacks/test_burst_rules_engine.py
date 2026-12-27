@@ -15,6 +15,7 @@ Tests cover:
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
+import requests
 from django.test import TestCase
 from django.utils import timezone
 
@@ -37,7 +38,7 @@ from api.stacks.burst_rules import (
     group_photos_by_timestamp,
     group_photos_by_visual_similarity,
 )
-from api.tests.utils import create_test_photo, create_test_user
+from api.tests.utils import create_test_file, create_test_photo, create_test_user
 
 
 class BurstRuleTypesTestCase(TestCase):
@@ -1199,25 +1200,31 @@ class BurstDetectionIntegrationTestCase(TestCase):
 
         base_time = timezone.now()
         photos = []
-
-        for i in range(4):
-            photo = create_test_photo(owner=self.user)
-            photo.exif_timestamp = base_time + timezone.timedelta(milliseconds=300 * i)
-            photo.main_file.path = f"/photos/burst/IMG_{i:03d}.jpg"
-            photo.main_file.save()
-            photo.save()
+        for i in range(1, 4):
+            path = f"/photos/burst/IMG_20151009_143426_BURST{i}.jpg"
+            photo = create_test_photo(
+                owner=self.user,
+                main_file=create_test_file(path, self.user),
+                exif_timestamp=base_time + timedelta(milliseconds=300 * i),
+            )
             photos.append(photo)
-
-        # Run burst detection
-        detect_burst_sequences(self.user)
-
-        # Check for burst stacks
-        _burst_stacks = PhotoStack.objects.filter(
-            owner=self.user, stack_type=PhotoStack.StackType.BURST_SEQUENCE
+        create_test_photo(
+            owner=self.user,
+            main_file=create_test_file("/photos/burst/IMG_0001.jpg", self.user),
+            exif_timestamp=base_time,
         )
 
-        # Should have created at least one burst stack
-        # (depends on detection rules being enabled)
+        with patch(
+            "api.runtime.sidecars.http.post", side_effect=requests.ConnectionError
+        ) as post:
+            self.assertEqual(detect_burst_sequences(self.user), 1)
+        post.assert_called()
+        stack = PhotoStack.objects.get(
+            owner=self.user, stack_type=PhotoStack.StackType.BURST_SEQUENCE
+        )
+        self.assertCountEqual(
+            stack.photos.values_list("pk", flat=True), [photo.pk for photo in photos]
+        )
 
     def test_case_insensitive_pattern_matching(self):
         """Test that filename patterns are case-insensitive."""
