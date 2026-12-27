@@ -275,14 +275,14 @@ def table_names(page: str) -> set[str]:
     return set(re.findall(r"^\|\s*`([A-Z][A-Z0-9_]*)`\s*\|", page, re.MULTILINE))
 
 
-def all_read_names() -> dict[str, set[str]]:
+def all_read_names() -> tuple[dict[str, set[str]], list[str]]:
     """Every name the backend, its entrypoints or the k8s config reads or sets, with where."""
-    names, _ = backend_reads()
+    names, unresolved = backend_reads()
     merged = {name: set(where) for name, where in names.items()}
     for source in (entrypoint_reads(), k8s_names()):
         for name, where in source.items():
             merged.setdefault(name, set()).update(where)
-    return merged
+    return merged, unresolved
 
 
 class EnvReadDetectionTest(SimpleTestCase):
@@ -368,15 +368,15 @@ class EnvReadDetectionTest(SimpleTestCase):
     repository_present(), "needs the repository checkout (deploy/ and the docs page)"
 )
 class EnvironmentVariablesDocumentedTest(SimpleTestCase):
-    def setUp(self):
-        super().setUp()
-        self.page = ENV_PAGE.read_text(encoding="utf-8")
-        self.reads = all_read_names()
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.page = ENV_PAGE.read_text(encoding="utf-8")
+        cls.reads, cls.unresolved = all_read_names()
 
     def test_python_reads_are_all_literal(self):
         """A name built at run time cannot be checked; read it with a literal or a constant."""
-        _, unresolved = backend_reads()
-        self.assertEqual([], unresolved)
+        self.assertEqual([], self.unresolved)
 
     def test_scanner_sees_the_variables_it_must_see(self):
         for name in (
