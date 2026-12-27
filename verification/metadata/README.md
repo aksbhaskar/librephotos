@@ -14,6 +14,8 @@ Last confirmed against the code at d681256e1.
 
 The date rules were compared again when an impossible date in a file name became a DEBUG line and a rule without usable date parts a warning (`api/metadata/datetime_rules.py`, 1.8.0): the rule still answers None, so no step of a model changed.
 
+The history page and the ten recent edits in photo metadata now read the editor's username in the same statement as the edits. A rename that commits after that statement starts can appear on the next read. The page count still runs separately. The models cover writes to the photo and its file and delivery of changes through sync. They do not model display names in history, and no write or sync step changes.
+
 ## EditorVersions
 
 Promise: a ready rendition on disk is the current version's picture, never an older one (and it is there); the version goes up by one on every store; the recipe the user stored last is the one kept, no background save writes an older one; every pending rendition is queued or rendering once the requests are over; and with lost render tasks, a pending rendition ends in the end.

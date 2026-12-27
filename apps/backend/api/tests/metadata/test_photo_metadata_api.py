@@ -20,6 +20,7 @@ from rest_framework.test import APIClient, APITestCase
 
 from api.models.photo_caption import PhotoCaption
 from api.models.photo_metadata import MetadataEdit, PhotoMetadata
+from api.models.user import get_deleted_user
 from api.tests.utils import create_test_photo, create_test_tag, create_test_user
 
 
@@ -69,6 +70,10 @@ class PhotoMetadataRetrieveTestCase(APITestCase):
 
         response = self.client.get(f"/api/photos/{other_photo.pk}/metadata/")
         self.assertEqual(response.status_code, 404)
+
+        other_photo.shared_to.add(self.user)
+        history = self.client.get(f"/api/photos/{other_photo.pk}/metadata/history/")
+        self.assertEqual(history.status_code, 404)
 
     def test_get_metadata_admin_can_access_any(self):
         """Test that admin can access any photo's metadata."""
@@ -270,26 +275,36 @@ class PhotoMetadataHistoryTestCase(APITestCase):
         self.assertEqual(len(response.data["results"]), 1)
 
     def test_history_pagination(self):
-        """Test history pagination."""
-        metadata, _ = PhotoMetadata.objects.get_or_create(photo=self.photo)
-
-        # Create many edit records
-        for i in range(25):
-            MetadataEdit.objects.create(
+        PhotoMetadata.objects.get_or_create(photo=self.photo)
+        editors = (self.user, get_deleted_user())
+        edits = [
+            MetadataEdit(
+                id=uuid.UUID(int=i),
                 photo=self.photo,
-                user=self.user,
-                field_name="rating",
-                old_value=i,
-                new_value=i + 1,
+                user=editors[i % len(editors)],
+                field_name="title",
+                new_value=f"Title {i}",
             )
+            for i in range(1, 26)
+        ]
+        MetadataEdit.objects.bulk_create(edits)
+        MetadataEdit.objects.filter(photo=self.photo).update(created_at=timezone.now())
 
-        # First page
-        response = self.client.get(
-            f"/api/photos/{self.photo.pk}/metadata/history/?page=1&page_size=10"
+        url = f"/api/photos/{self.photo.pk}/metadata/"
+        with self.assertNumQueries(3):
+            page = self.client.get(f"{url}history/", {"page_size": 10})
+        with self.assertNumQueries(6):
+            metadata = self.client.get(url)
+
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(metadata.status_code, 200)
+        self.assertEqual(page.data["count"], len(edits))
+        rows = page.data["results"]
+        self.assertEqual(
+            [(row["id"], row["user"], row["user_name"]) for row in rows],
+            [(str(e.pk), e.user_id, e.user.username) for e in reversed(edits[-10:])],
         )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.data["results"]), 10)
-        self.assertEqual(response.data["count"], 25)
+        self.assertEqual(metadata.data["edit_history"], rows)
 
     def test_history_ordered_by_date(self):
         """Test that history is ordered by date descending."""

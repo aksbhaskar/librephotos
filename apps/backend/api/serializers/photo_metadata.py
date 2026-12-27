@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, TypedDict
 
 from django.core.exceptions import ObjectDoesNotExist
+from django.db.models import QuerySet
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -21,6 +22,22 @@ from api.models import User
 from api.models.photo import Photo
 from api.models.photo_license import PhotoLicense, license_url
 from api.models.photo_metadata import MetadataEdit, PhotoMetadata
+
+
+def edits_for_history(photo: Photo) -> QuerySet[MetadataEdit]:
+    return (
+        MetadataEdit.objects.filter(photo=photo)
+        .select_related("user")
+        .only(
+            "id",
+            "field_name",
+            "old_value",
+            "new_value",
+            "created_at",
+            "user__username",
+        )
+        .order_by("-created_at", "-id")
+    )
 
 
 class MetadataEditSerializer(serializers.ModelSerializer):
@@ -202,11 +219,7 @@ class PhotoMetadataSerializer(serializers.ModelSerializer):
 
     def get_edit_history(self, obj: PhotoMetadata) -> list:
         """Get recent edit history for this photo."""
-        # -id tiebreaks edits sharing a created_at so the slice is stable; see
-        # MetadataEdit.Meta.
-        edits = MetadataEdit.objects.filter(photo=obj.photo).order_by(
-            "-created_at", "-id"
-        )[:10]
+        edits = edits_for_history(obj.photo)[:10]
         # Same output as MetadataEditSerializer(edits, many=True).data; built via
         # ListSerializer so the static type is the list it really returns.
         return serializers.ListSerializer(
