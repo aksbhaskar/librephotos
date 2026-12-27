@@ -15,7 +15,9 @@ Tests cover:
 
 import uuid
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from api.models.photo_stack import PhotoStack
@@ -477,6 +479,25 @@ class StackStatsAPITestCase(TestCase):
         # 4 unique photos (0,1,2,3)
         self.assertEqual(response.data["photos_in_stacks"], 4)
 
+    def test_stats_count_stacked_photos_without_embeddings(self) -> None:
+        stack = create_test_stack(owner=self.user)
+        hidden = create_test_photo(owner=self.user, hidden=True)
+        stack.photos.add(hidden, create_test_photo(owner=self.user))
+        for _ in range(2):
+            singleton = create_test_stack(owner=self.user)
+            singleton.photos.add(create_test_photo(owner=self.user))
+
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get("/api/stacks/stats")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["photos_in_stacks"], 2)
+        photos = connection.ops.quote_name(hidden._meta.db_table)
+        links = connection.ops.quote_name(stack.photos.through._meta.db_table)
+        counts = [q["sql"] for q in queries if photos in q["sql"] and links in q["sql"]]
+        self.assertEqual(len(counts), 1)
+        self.assertNotIn(connection.ops.quote_name("clip_embeddings"), counts[0])
+
     def test_stats_other_users_not_included(self):
         """Test stats don't include other user's stacks."""
         other_user = create_test_user()
@@ -494,6 +515,7 @@ class StackStatsAPITestCase(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["total_stacks"], 0)
+        self.assertEqual(response.data["photos_in_stacks"], 0)
 
 
 class StackDeleteAPITestCase(TestCase):
