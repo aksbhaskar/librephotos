@@ -1,0 +1,437 @@
+name: Measure backend coverage report cost
+
+on:
+  push:
+    branches: [experiment/backend-coverage-cost]
+    paths: ['.github/workflows/coverage-cost.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure coverage reporting on the pinned backend
+    if: >-
+      github.event_name == 'push' &&
+      github.event.created == true &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.ref == 'refs/heads/experiment/backend-coverage-cost' &&
+      github.repository == 'aksbhaskar/librephotos' &&
+      github.repository_owner == 'aksbhaskar' &&
+      github.actor == 'aksbhaskar' &&
+      github.triggering_actor == 'aksbhaskar' &&
+      github.workflow_ref == 'aksbhaskar/librephotos/.github/workflows/coverage-cost.yml@refs/heads/experiment/backend-coverage-cost' &&
+      github.workflow_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Reject repeat attempts before setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Check out the reviewed revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 361d8a01a9f2222a945cc35a6e88281f49e778c2
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Verify the checkout and install the standard test dependencies
+        working-directory: apps/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          trial="$RUNNER_TEMP/coverage-trial"
+          mkdir "$trial" "$trial/home"
+          cat > "$trial/probe.py" <<'PY'
+          """Profile one serial SQLite test run and compare reporting on its saved data."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import resource
+          import runpy
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          BASE = "361d8a01a9f2222a945cc35a6e88281f49e778c2"
+          TREE = "30484bf98aeb233642d4758c7a9f12de948ef08b"
+          ROOT = Path.cwd().resolve()
+          WORK = Path(__file__).resolve().parent
+          BIN = ROOT / ".venv/bin"
+          DATA = ROOT / ".coverage"
+          RC = ROOT / ".coveragerc"
+          FIELDS = ("executed", "statements", "excluded", "missing", "arcs")
+          ORDER = ("both", "gate", "gate", "both", "both", "gate")
+          CLOCK = time.perf_counter_ns
+          ENV = dict(os.environ, PATH=str(BIN) + ":" + os.environ["PATH"],
+                     VIRTUAL_ENV=str(BIN.parent), GIT_CONFIG_NOSYSTEM="1",
+                     GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1",
+                     GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0",
+                     PIP_DISABLE_PIP_VERSION_CHECK="1", CI="true", GITHUB_ACTIONS="true")
+          STAGE = "prepare"
+
+
+          def check(value):
+              if not value:
+                  raise RuntimeError("trial invariant failed")
+
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+
+          def encoded(value):
+              return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+          def save(name, value):
+              raw = encoded(value)
+              check(0 < len(raw) <= 160000)
+              with (WORK / name).open("xb") as f:
+                  f.write(raw)
+
+
+          def read(name):
+              p = WORK / name
+              check(p.is_file() and p.resolve() == p and p.stat().st_size <= 160000)
+              return json.loads(p.read_bytes())
+
+
+          def blob():
+              check(DATA.is_file() and DATA.resolve() == DATA and 100 < DATA.stat().st_size <= 64000000)
+              check(not list(ROOT.glob(".coverage-*")))
+              return sha(DATA.read_bytes())
+
+
+          def child_cpu():
+              r = resource.getrusage(resource.RUSAGE_CHILDREN)
+              return round((r.ru_utime + r.ru_stime) * 1e9)
+
+
+          def invoke(args, limit, cwd=ROOT, env=ENV, expect=0):
+              # Test output can contain local paths and arbitrary messages. Keep it private.
+              with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                  cpu = child_cpu()
+                  start = CLOCK()
+                  p = subprocess.run(args, cwd=cwd, env=env, stdout=out, stderr=err,
+                           stdin=subprocess.DEVNULL, timeout=limit, umask=0o022)
+                  cost = [CLOCK() - start, child_cpu() - cpu]
+                  check(p.returncode == expect)
+                  check(out.tell() <= 32000000 and err.tell() <= 32000000)
+                  out.seek(0)
+                  err.seek(0)
+                  return cost, out.read(), err.read(), p.returncode
+
+
+          def git(*args):
+              return invoke(["git", *args], 20)[1].strip().decode("ascii")
+
+
+          def pin():
+              check(sys.version_info[:2] == (3, 14) and ROOT.parts[-2:] == ("apps", "backend"))
+              check(WORK.name == "coverage-trial" and not WORK.is_relative_to(ROOT.parents[1]))
+              check(git("rev-parse", "HEAD") == BASE and git("rev-parse", "HEAD^{tree}") == TREE)
+              check(git("status", "--porcelain", "--untracked-files=no") == "")
+              check(git("hash-object", ".coveragerc") == "41df058396d3955d62fcc646a7cbba0c18b7ff5b")
+              check(git("hash-object", "manage.py") == "9b5ff642213f2201cc31269b6c05735492e38d39")
+              check(git("hash-object", "scripts/setup_test_env.sh") == "54c227387f8b97a250931ec97a8a6c7dfc45e009")
+              check("NO_COVERAGE" not in os.environ and not any(k.startswith("COVERAGE_") for k in os.environ))
+
+
+          def setup():
+              pin()
+              run, attempt, head = sys.argv[2:]
+              check(re.fullmatch("[1-9][0-9]{0,19}", run) and attempt == "1")
+              check(re.fullmatch("[0-9a-f]{40}", head) and head != BASE)
+              check(not BIN.parent.exists() and not DATA.exists() and not (ROOT / "htmlcov").exists())
+              venv = invoke([sys.executable, "-m", "venv", ".venv"], 45)[0]
+              install = invoke(["bash", "scripts/setup_test_env.sh"], 360)[0]
+              check(shutil.which("coverage", path=ENV["PATH"]) == str(BIN / "coverage"))
+              invoke([str(BIN / "python"), "-I", "-c",
+                      'import shutil, sys\nsys.exit(0 if "ffmpeg_bin" in (shutil.which("ffmpeg") or "") else 1)'], 25)
+              pin()
+              save("setup.json", dict(base=BASE, tree=TREE, head=head, run=run, attempt=1,
+                                      python=sys.version.split()[0], venv=venv, install=install,
+                                      cpus=len(os.sched_getaffinity(0)), probe=sha(Path(__file__).read_bytes())))
+
+
+          def check_package():
+              import coverage
+              check(coverage.__version__ == "7.18.0")
+              c = coverage.Coverage()
+              check(c.get_option("run:branch") and c.get_option("report:fail_under") == 91)
+              check(Path(c.config.data_file).resolve() == DATA)
+              return coverage.Coverage
+
+
+          def measure(fn):
+              cpu = time.process_time_ns()
+              start = CLOCK()
+              result = fn()
+              return result, [CLOCK() - start, time.process_time_ns() - cpu]
+
+
+          def suite_child():
+              # Time direct management-command calls only, forwarding each call exactly once.
+              sys.path.insert(0, str(ROOT))
+              cls = check_package()
+              fields = {}
+              direct = []
+
+              def wrap(key):
+                  actual = getattr(cls, key)
+
+                  def timed(self, *args, **kwargs):
+                      caller = sys._getframe(1)
+                      if (caller.f_code.co_filename not in ("manage.py", str(ROOT / "manage.py"))
+                              or caller.f_locals.get("cov") is not self):
+                          return actual(self, *args, **kwargs)
+                      check(not args and not kwargs)
+                      direct.append(key)
+                      if key == "report":
+                          sys.stdout.flush()
+                          fields["text_start"] = sys.stdout.buffer.tell()
+                      value, fields[key] = measure(lambda: actual(self))
+                      if key == "save":
+                          fields["data"] = blob()
+                      if key == "report":
+                          sys.stdout.flush()
+                          fields["text_end"] = sys.stdout.buffer.tell()
+                      if key in ("html_report", "report"):
+                          fields[key + "_pc"] = round(value, 8)
+                      return value
+
+                  setattr(cls, key, timed)
+
+              for name in ("stop", "save", "html_report", "report"):
+                  wrap(name)
+              sys.argv = ["manage.py", "test", "api.tests", "nextcloud"]
+              runpy.run_path("manage.py", run_name="__main__")
+              check(direct == ["stop", "save", "html_report", "report"])
+              check(fields["data"] == blob())
+              save("direct.json", fields)
+
+
+          def html(root):
+              check(root.resolve() == root and (root / "index.html").is_file())
+              files = list(root.rglob("*"))
+              check(0 < len(files) < 10000 and all(not p.is_symlink() for p in files))
+              sizes = [f.stat().st_size for f in files if f.is_file()]
+              return [len(sizes), sum(sizes)]
+
+
+          def summary(out):
+              check(0 < len(out) < 1048576)
+              totals = re.findall(rb"(?m)^TOTAL\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s*$", out)
+              check(len(totals) == 1)
+              return dict(text=sha(out), bytes=len(out), totals=list(map(int, totals[0])))
+
+
+          def suite():
+              pin()
+              check(not DATA.exists() and not (ROOT / "htmlcov").exists())
+              env = dict(ENV, BASE_LOGS="/tmp/librephotos/logs", BASE_DATA="/tmp/librephotos",
+                         SECRET_KEY="test-secret-key", DJANGO_SETTINGS_MODULE="librephotos.settings.test_sqlite",
+                         PYTHON_VERSION="3.14")
+              clock, out, err, code = invoke([str(BIN / "python"), "-I", __file__, "suite-child"], 1500, env=env)
+              evidence = read("direct.json")
+              a, b = (evidence.pop(k) for k in ("text_start", "text_end"))
+              check(0 <= a < b <= len(out) and evidence["data"] == blob())
+              stream = out + b"\n" + err
+              counts = []
+              for pattern in (rb"Found (\d+) test\(s\)\.", rb"Ran (\d+) tests in [\d.]+s", rb"OK \(skipped=(\d+)\)"):
+                  matches = re.findall(pattern, stream)
+                  check(len(matches) == 1)
+                  counts.append(int(matches[0]))
+              evidence.update(summary(out[a:b]))
+              evidence.update(html=html(ROOT / "htmlcov"), timing=clock, code=code, counts=counts)
+              save("suite.json", evidence)
+
+
+          def gate(control):
+              check(blob() == control["data"])
+              check(shutil.which("coverage", path=ENV["PATH"]) == str(BIN / "coverage"))
+              cost, out, _, code = invoke(["coverage", "report"], 60)
+              result = summary(out)
+              check(all(control[k] == result[k] for k in result))
+              check(blob() == control["data"])
+              return dict(result, timing=cost, code=code, data=control["data"])
+
+
+          def snapshot():
+              c = check_package()()
+              c.load()
+              data = c.get_data()
+              check(data.has_arcs())
+              sources = set(c.get_option("run:source"))
+              check(sources == {"api", "librephotos", "nextcloud", "service", "image_similarity"})
+              rows = []
+              for file in sorted(data.measured_files()):
+                  name = Path(file).resolve().relative_to(ROOT)
+                  check(name.parts[0] in sources and name.suffix == ".py")
+                  _, statements, excluded, missing, _ = c.analysis2(file)
+                  detail = dict(executed=sorted(data.lines(file) or []), statements=statements,
+                                excluded=excluded, missing=missing, arcs=sorted(data.arcs(file) or []))
+                  rows.append([sha(name.as_posix().encode()), *(len(detail[k]) for k in FIELDS), sha(encoded(detail))])
+              check(0 < len(rows) <= 850 and len(set(r[0] for r in rows)) == len(rows))
+              return sorted(rows)
+
+
+          def render_child():
+              index = int(sys.argv[2])
+              check(0 <= index < len(ORDER) and ORDER[index] == "both")
+              dest = WORK / f"html-{index}"
+              check(not dest.exists())
+              c = check_package()()
+              _, load = measure(c.load)
+              hp, ht = measure(lambda: c.html_report(directory=str(dest)))
+              tp, tt = measure(c.report)
+              save(f"render-{index}.json", dict(load=load, html_report=ht, report=tt, html=html(dest),
+                                               html_report_pc=round(hp, 8), report_pc=round(tp, 8)))
+
+
+          def controls():
+              # The real suite database is never replaced. Test the same CLI in separate folders.
+              from coverage import CoverageData
+              codes = {}
+              for label, expected in (("missing", 1), ("corrupt", 1), ("90", 2), ("91", 0), ("92", 0)):
+                  folder = WORK / ("test-" + label)
+                  folder.mkdir()
+                  shutil.copyfile(RC, folder / ".coveragerc")
+                  target = folder / ".coverage"
+                  if label == "corrupt":
+                      target.write_bytes(b"not a coverage database")
+                  if label.isdigit():
+                      n = int(label)
+                      source = folder / "api" / "boundary.py"
+                      source.parent.mkdir()
+                      source.write_text("item = 1\n" * 100, encoding="utf8")
+                      d = CoverageData(basename=str(target))
+                      d.add_arcs({str(source): [(-1, 1), *((i, i + 1) for i in range(1, n)), (n, -1)]})
+                      d.write()
+                      d.close()
+                  _, out, _, codes[label] = invoke(["coverage", "report"], 15, cwd=folder, expect=expected)
+                  if label.isdigit():
+                      check(summary(out)["totals"] == [100, 100 - n, 0, 0, n])
+              return codes
+
+
+          def boundaries():
+              pin()
+              check_package()
+              check(not DATA.exists())
+              save("controls.json", controls())
+              check(not DATA.exists())
+
+
+          def require_gate():
+              pin()
+              check_package()
+              save("gate.json", gate(read("suite.json")))
+
+
+          def compare():
+              global STAGE
+              pin()
+              main = read("suite.json")
+              real = read("gate.json")
+              check(blob() == main["data"] == real["data"])
+              STAGE = "snapshot"
+              rows = snapshot()
+              pairs = []
+              for index, arm in enumerate(ORDER):
+                  STAGE = "replay-" + str(index)
+                  check(blob() == main["data"])
+                  row = dict(arm=arm)
+                  if arm == "both":
+                      process, out, _, code = invoke([sys.executable, "-I", __file__, "render-child", str(index)], 90)
+                      r = read(f"render-{index}.json")
+                      r.update(summary(out))
+                      check(all(r[k] == main[k] for k in ("text", "totals", "bytes", "html_report_pc", "report_pc")))
+                      check(blob() == main["data"])
+                      row["render"] = dict(r, timing=process, code=code)
+                  row["gate"] = gate(main)
+                  pairs.append(row)
+              STAGE = "repeat-snapshot"
+              after = snapshot()
+              check(rows == after and blob() == main["data"])
+              STAGE = "gate-controls"
+              negative = read("controls.json")
+              check(main["counts"] == [12854, 12854, 152])
+              check(blob() == main["data"])
+              pin()
+              STAGE = "export"
+              save("timings.json", dict(version=1, setup=read("setup.json"), coverage="7.18.0",
+                                       suite=main, gate=real, comparisons=pairs, controls=negative,
+                                       rows=rows, before=sha(encoded(rows)), after=sha(encoded(after))))
+
+
+          if __name__ == "__main__":
+              try:
+                  commands = {"setup": setup, "suite": suite, "suite-child": suite_child,
+                              "gate": require_gate, "boundaries": boundaries,
+                              "compare": compare, "render-child": render_child}
+                  STAGE = sys.argv[1]
+                  commands[STAGE]()
+              except Exception:
+                  print("Measurement stopped at " + STAGE, file=sys.stderr)
+                  raise SystemExit(1) from None
+          PY
+          env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" HOME="$trial/home" LANG=C.UTF-8 \
+            python -I "$trial/probe.py" setup "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA"
+      - name: Check the independent CLI threshold in isolated fixtures
+        working-directory: apps/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          trial="$RUNNER_TEMP/coverage-trial"
+          env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" HOME="$trial/home" LANG=C.UTF-8 \
+            .venv/bin/python -I "$trial/probe.py" boundaries
+      - name: Time one full serial SQLite suite
+        working-directory: apps/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          trial="$RUNNER_TEMP/coverage-trial"
+          env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" HOME="$trial/home" LANG=C.UTF-8 \
+            .venv/bin/python -I "$trial/probe.py" suite
+      - name: Require coverage report on the saved data
+        working-directory: apps/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          trial="$RUNNER_TEMP/coverage-trial"
+          env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" HOME="$trial/home" LANG=C.UTF-8 \
+            .venv/bin/python -I "$trial/probe.py" gate
+      - name: Compare report calls and verify per-file data
+        working-directory: apps/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          trial="$RUNNER_TEMP/coverage-trial"
+          env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" HOME="$trial/home" LANG=C.UTF-8 \
+            .venv/bin/python -I "$trial/probe.py" compare
+      - name: Retain only bounded timings and fingerprints
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: coverage-cost-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-trial/timings.json
+          if-no-files-found: error
+          retention-days: 7
