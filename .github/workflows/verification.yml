@@ -38,4 +38,13 @@ jobs:
       - name: test the verification checker
         run: node --test scripts/check-verification.test.mjs
       - name: model-check every spec against verification/expectations.json
-        run: node scripts/check-verification.mjs
+        shell: bash
+        env:
+          EVERYSTATE_SHA256: 972ba789f023e37b1323dcd67baec56183266e1d0d1ed0cf9f86c039c44b73c5
+        run: |
+          version=$(node --input-type=module -e 'import { EVERYSTATE_VERSION } from "./scripts/check-verification.mjs"; console.log(EVERYSTATE_VERSION)')
+          npm install --prefix "$RUNNER_TEMP/checker" --ignore-scripts --no-save --no-audit --no-fund "everystate@$version"
+          export EVERYSTATE="$RUNNER_TEMP/checker/node_modules/everystate/native/linux-x64/everystate"
+          echo "$EVERYSTATE_SHA256  $EVERYSTATE" | sha256sum --check
+          chmod +x "$EVERYSTATE"
+          node scripts/check-verification.mjs
