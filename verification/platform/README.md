@@ -670,3 +670,5 @@ How the backend serves its static files is not modelled: since 1.8.0 `production
 The commands `clear_cache`, `createadmin` and `createuser` are one statement each on data nobody else writes at that moment. The record of a moved standalone install is written once, whole, and read at the next start.
 
 **Show in Finder** / **Show in File Explorer** (`apps/backend/api/photos/show_in_folder.py`, `librephotos/file_manager.py`, `ShowInFolderView`): nothing is saved, the files are only read, and no request depends on another one. The only shared state is the semaphore that counts the threads waiting for a drive, which each thread gives back in `finally`. The tests cover it (`test_show_in_folder`).
+
+Last confirmed the album reads in `api/dataviz/stats.py` against `361d8a01a` and this change. `get_count_stats` still counts nonempty event albums before the day count and nonempty user albums after it. The link tables require a photo key, so testing for one link preserves the positive count check. Each count remains a single read outside the statistics cache. No model step changes.

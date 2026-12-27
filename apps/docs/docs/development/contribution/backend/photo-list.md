@@ -52,6 +52,10 @@ Images taken in the same second keep the order of their file paths, which is how
 
 What a client lays a day out with before its images load: `{"id", "numberOfItems", "aspectRatios": [...], "page_after": [...]}`. `aspectRatios` holds every image's aspect ratio in the day's order. `page_after[i]` is the `after` that opens page `i + 1` of `limit` images (`?limit=<n>`, default 100), null for the first.
 
+### `GET /api/stats/`
+
+`num_albumauto` counts event albums and `num_albumuser` counts user albums owned by the caller. Each album counts once if it has any photo links, even if none of those photos appear in the timeline. A cover alone does not count as a link.
+
 ## How React Pig works
 
 - Fetch the days with the count of their images with `GET /api/days/`.
