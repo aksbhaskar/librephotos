@@ -24,14 +24,21 @@ class DeadNetworkDrive:
         self.gate.wait(60)
         return self.answer
 
-    def let_go(self):
+    def _release(self, question):
         self.gate.set()
+        if question is not None and not question.answered.wait(10):
+            raise AssertionError("The folder answer did not finish within 10 seconds")
+
+    def let_go(self):
+        with folder_answer._lock:
+            question = folder_answer._open.get(NETWORK_DRIVE)
+        self._release(question)
 
     def answers(self, problem):
-        [question] = folder_answer._open.values()
+        with folder_answer._lock:
+            question = folder_answer._open[NETWORK_DRIVE]
         self.answer = problem
-        self.gate.set()
-        question.answered.wait(10)
+        self._release(question)
         self.gate = threading.Event()
 
 
@@ -39,7 +46,6 @@ class FolderThatDoesNotAnswerTest(TestCase):
     def setUp(self):
         folder_answer._known.clear()
         self.drive = DeadNetworkDrive()
-        self.addCleanup(self.drive.let_go)
         for target, value in (
             ("reading_problem", self.drive),
             ("library_path", lambda path: path),
@@ -48,6 +54,7 @@ class FolderThatDoesNotAnswerTest(TestCase):
             patcher = mock.patch(f"api.photos.folder_answer.{target}", value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.addCleanup(self.drive.let_go)
 
     def much_later(self):
         for question in folder_answer._open.values():
