@@ -401,6 +401,7 @@ class PhotoStackStatsView(APIView):
         photos_in_stacks = (
             Photo.objects.owned_by(user)
             .filter(stacks__in=listed.values("pk"))
+            .values("pk")
             .distinct()
             .count()
         )

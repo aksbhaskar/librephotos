@@ -60,3 +60,7 @@ The photos named and the photos of the stacks come from one `UNION`. With an `OR
 Use it for any new code that puts photos into a stack, takes them out, or chooses a cover. The permanent delete of a photo, the repair that merges a RAW photo and the detection of bursts use it too. `restore_photos` uses it because a photo that comes back may become the cover of its stack, and `Duplicate._lock` because resolving or reverting a duplicate group restores photos. `trash_photos` locks its photos in the same order before it writes: a plain `UPDATE` locks rows in no order and deadlocks with a stack request. An account comes before its photos (see [Sharing writes](./share-writes.md)).
 
 The models are `verification/organize/StackChanges.tla` (what can get lost) and `StackLocks.tla` (who waits for whom), and the tests `api/tests/stacks/test_stack_races_postgres.py`.
+
+## Counting photos across stacks
+
+<Since version="1.9.0" /> `GET /api/stacks/stats` counts distinct photo IDs for `photos_in_stacks`. A photo in two listed stacks counts once, and the database can skip its metadata. Each burst, bracket or manual stack needs at least two members to qualify. Hidden and trashed photos can count here even though `total_photos` excludes them.

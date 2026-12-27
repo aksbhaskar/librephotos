@@ -363,6 +363,8 @@ Promise: no two changes of stacks, of the trash or of the library wait for each 
 
 The delete of an account takes the accounts first and then its photos (`sharing/AccountLocks`), so it fits this order: a stack only holds photos of its owner. A run of every pair of these requests and of account deletions with four threads on PostgreSQL (91 pairs, 3 seconds each, 10,186 requests) found no deadlock with the order above. The code before had 19 in the 66 pairs without duplicate groups, and 18 were left while a resolve still asked for the stacks after it had the group.
 
+Compared `StackChanges` and `StackLocks` with `PhotoStackStatsView.get` at 361d8a01 plus the switch to distinct photo IDs. The view counts the owner's photos in the union of qualifying stacks. It changes neither `members` nor the rows any transaction locks, so both models keep the same steps.
+
 ## AdminForm
 
 Promise: a change form of the Django admin that was opened before the app wrote the row cannot put the older values back (`NewerKept`). It stands for the admins of `Photo`, `Person`, `AlbumUser` and `AlbumAuto` in `apps/backend/api/admin.py`.
