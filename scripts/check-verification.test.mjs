@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -136,5 +137,24 @@ describe("everystate command", () => {
     const windows = everystateCommand({ Path: "C:\\Windows" }, "win32", "C:\\node\\node.exe");
     assert.equal(windows.shell, true);
     assert.match(windows.env.Path, /^C:\\node;C:\\Windows$/);
+  });
+
+  it("exits after reporting a missing verifier", () => {
+    const { checks } = JSON.parse(readFileSync(join(repoRoot, EXPECTATIONS_FILE), "utf8"));
+    const root = mkdtempSync(join(tmpdir(), "verification-"));
+    try {
+      const run = spawnSync(process.execPath, ["scripts/check-verification.mjs", "--only", checks[0].config], {
+        cwd: repoRoot,
+        env: { ...process.env, EVERYSTATE: join(root, "absent") },
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      assert.ifError(run.error);
+      assert.equal(run.status, 1, run.stderr);
+      assert.match(run.stdout, /ENOENT/);
+      assert.match(run.stdout, /verification: 0 of 1 configurations as expected/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
