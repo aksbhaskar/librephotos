@@ -21,7 +21,8 @@ Model-checks every spec configuration listed in ${EXPECTATIONS_FILE} with everys
 ${EVERYSTATE_VERSION} and fails when a result differs from its expectation, when a .cfg under
 ${VERIFICATION_DIR}/ has no entry, or when a glob in verification/stateful-paths.json matches no file.
 EVERYSTATE=<path to the binary> runs a local everystate instead of npx everystate@${EVERYSTATE_VERSION}.
---only runs the entries whose config starts with <prefix> (for example jobs/ or jobs/QueueLease).`;
+--only runs the entries whose config starts with <prefix> (for example jobs/ or jobs/QueueLease).
+--jobs limits parallel checks to a positive integer (default at most 4).`;
 
 export const isPrivate = (path) => path.split("/").includes("private");
 
@@ -131,19 +132,18 @@ function runOne(tool, root, check) {
 }
 
 async function runAll(tool, root, checks, jobs) {
-  const outcomes = new Array(checks.length);
+  let passed = 0;
   let next = 0;
   const lane = async () => {
     while (next < checks.length) {
-      const index = next++;
-      outcomes[index] = await runOne(tool, root, checks[index]);
-      const { check, result, error } = outcomes[index];
+      const { check, result, error } = await runOne(tool, root, checks[next++]);
       const ok = result && matches(check.expect, result);
+      if (ok) passed++;
       console.log(`${ok ? "pass" : "FAIL"}  ${check.config}  expected ${describeExpect(check.expect)}, got ${error ?? describeExpect(result.status === "ok" ? "ok" : result)}`);
     }
   };
   await Promise.all(Array.from({ length: Math.min(jobs, checks.length) }, lane));
-  return outcomes;
+  return passed;
 }
 
 function gitFiles(root) {
@@ -164,6 +164,8 @@ async function main() {
     console.log(USAGE);
     return 0;
   }
+  const jobs = Number(values.jobs ?? Math.max(1, Math.min(4, availableParallelism())));
+  if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error("--jobs must be a positive safe integer");
   const verificationRoot = join(repoRoot, VERIFICATION_DIR);
   const { checks } = JSON.parse(readFileSync(join(repoRoot, EXPECTATIONS_FILE), "utf8"));
   const absolute = checks.map((check) => ({ ...check, spec: `${VERIFICATION_DIR}/${check.spec}`, config: `${VERIFICATION_DIR}/${check.config}` }));
@@ -172,11 +174,9 @@ async function main() {
   for (const glob of deadGlobs(readStatefulPaths(repoRoot), gitFiles(repoRoot), (path) => readFileSync(join(repoRoot, path), "utf8"))) problems.push(`verification/stateful-paths.json: "${glob}" matches no file`);
   for (const problem of problems) console.log(problem);
   const selected = absolute.filter((check) => !values.only || check.config.startsWith(`${VERIFICATION_DIR}/${values.only}`));
-  const jobs = Number(values.jobs ?? Math.max(1, Math.min(4, availableParallelism())));
-  const outcomes = await runAll(everystateCommand(), repoRoot, selected, jobs);
-  const failed = outcomes.filter(({ check, result }) => !result || !matches(check.expect, result));
-  console.log(`verification: ${selected.length - failed.length} of ${selected.length} configurations as expected, ${problems.length} problem(s) in the expectations`);
-  if (failed.length > 0 || problems.length > 0) {
+  const passed = await runAll(everystateCommand(), repoRoot, selected, jobs);
+  console.log(`verification: ${passed} of ${selected.length} configurations as expected, ${problems.length} problem(s) in the expectations`);
+  if (passed !== selected.length || problems.length > 0) {
     console.log(
       "A change to stateful code is modelled under verification/<area>/ and its result recorded in verification/expectations.json. A fix flips its bug entry to \"ok\"; never weaken a model to change a result.",
     );

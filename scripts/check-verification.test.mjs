@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -20,6 +21,23 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const ok = { spec: "a/A.tla", config: "a/A.cfg", expect: "ok" };
 const violated = { status: "invariant", name: "OnePhoto" };
+
+describe("verification workers", () => {
+  it("rejects invalid job counts before reporting results", () => {
+    const { checks } = JSON.parse(readFileSync(join(repoRoot, EXPECTATIONS_FILE), "utf8"));
+    for (const jobs of ["0", "many", "1.5", "Infinity", "9007199254740992"]) {
+      const args = ["scripts/check-verification.mjs", "--only", checks[0].config, `--jobs=${jobs}`];
+      const run = spawnSync(process.execPath, args, {
+        cwd: repoRoot,
+        env: { ...process.env, EVERYSTATE: process.execPath },
+        encoding: "utf8",
+      });
+      assert.equal(run.status, 2, run.stdout);
+      assert.match(run.stderr, /--jobs must be a positive safe integer/);
+      assert.doesNotMatch(run.stdout, /verification:/);
+    }
+  });
+});
 
 describe("results", () => {
   it("reads the JSON object on the last line of everystate -json", () => {
