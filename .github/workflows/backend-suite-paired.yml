@@ -1,0 +1,696 @@
+name: Record branch coverage for four test processes
+on:
+  push:
+    branches: [experiment/backend-suite-paired]
+permissions:
+  contents: read
+env:
+  PROFILE_BASE: 84cdbf3a6fd64bb0870f36221b514af9a5f9df1c
+jobs:
+  django:
+    if: github.repository == 'aksbhaskar/librephotos' && github.actor == 'aksbhaskar'
+    name: django (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 84cdbf3a6fd64bb0870f36221b514af9a5f9df1c
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        id: install
+        working-directory: apps/backend
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          bash scripts/setup_test_env.sh
+
+      - name: ffmpeg comes from the wheel, not the runner
+        working-directory: apps/backend
+        run: |
+          sudo apt-get remove -y ffmpeg >/dev/null 2>&1 || true
+          sudo rm -f /usr/bin/ffmpeg /usr/bin/ffprobe
+          . .venv/bin/activate
+          python - <<'PY'
+          import shutil, subprocess
+          print("ffmpeg:", shutil.which("ffmpeg"), "ffprobe:", shutil.which("ffprobe"))
+          assert "ffmpeg_bin" in (shutil.which("ffmpeg") or ""), "ffmpeg not from the wheel"
+          subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=64x64:rate=5", "-c:v", "libx264", "-y", "/tmp/wheel-smoke.mp4"], check=True)
+          out = subprocess.run(["ffprobe", "-hide_banner", "-v", "error", "-show_entries", "stream=codec_name", "-of", "default=nw=1", "/tmp/wheel-smoke.mp4"], check=True, capture_output=True, text=True).stdout
+          assert "codec_name=h264" in out, out
+          PY
+
+      - name: Django system checks
+        working-directory: apps/backend
+        env:
+          BASE_LOGS: /tmp/librephotos/logs
+          BASE_DATA: /tmp/librephotos
+          SECRET_KEY: test-secret-key
+          DJANGO_SETTINGS_MODULE: librephotos.settings.test_sqlite
+        run: |
+          . .venv/bin/activate
+          python manage.py check --fail-level WARNING
+
+      - name: OpenAPI schema is current (openapi.json, openapi-baseline.txt)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.python == '3.14' }}
+        working-directory: apps/backend
+        run: |
+          . .venv/bin/activate
+          python scripts/openapi_schema.py --check
+
+      - name: Measure all tests across four top-level processes
+        id: suite
+        working-directory: apps/backend
+        env:
+          BASE_LOGS: /tmp/librephotos/logs
+          BASE_DATA: /tmp/librephotos
+          SECRET_KEY: test-secret-key
+          DJANGO_SETTINGS_MODULE: librephotos.settings.test_sqlite
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          . .venv/bin/activate
+          if [ "$PYTHON_VERSION" != "3.14" ]; then export NO_COVERAGE=1; fi
+          set -eu
+          test "$(git rev-parse HEAD)" = "$PROFILE_BASE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          PROBE_DIR="$RUNNER_TEMP/backend-measurements"
+          export PROFILE_DIR="$RUNNER_TEMP/backend-results"
+          mkdir -m 700 "$PROBE_DIR" "$PROFILE_DIR"
+          cat > "$PROBE_DIR/backend_profile.py" <<'END_PROBE'
+          """Measure the serial suite with Django's usual discovery and database setup."""
+          import hashlib
+          import json
+          import os
+          import unittest
+          from collections import Counter
+          from pathlib import Path
+          from time import perf_counter_ns as wall
+          from time import process_time_ns as cpu
+
+          from django.test.runner import DiscoverRunner
+          from django.test.utils import iter_test_cases
+
+          phases = {}
+          fixtures = []
+          tests = []
+          discovery = []
+
+
+          def stamp():
+              return wall(), cpu()
+
+
+          def elapsed(start):
+              return [(x - y) // 1000 for x, y in zip(stamp(), start, strict=True)]
+
+
+          def phase(method):
+              def record(*args, **kwargs):
+                  start = stamp()
+                  try:
+                      return method(*args, **kwargs)
+                  finally:
+                      phases[method.__name__] = elapsed(start)
+
+              return record
+
+
+          def label(cls):
+              return cls.__module__ + "." + cls.__qualname__
+
+
+          def skip_metadata(key, reason):
+              import hashlib
+              import re
+
+              # Keep a literal reason digest in events alongside these diagnostics.
+              kind, value = "literal", str(reason)
+              if key.startswith("api.tests.ml_services.test_openclip_golden."):
+                  v, n = re.subn(r"^OpenCLIP bundle not found at [^;\n]+; set ", "OpenCLIP bundle not found at <bundle>; set ", value)
+                  if n == 1:
+                      kind, value = "OpenCLIP bundle absent", v
+              elif key.startswith("api.tests.ocr.test_ocr_engine_golden."):
+                  v, n = re.subn(r"^OCR model bundle not found at [^;\n]+; set ", "OCR model bundle not found at <bundle>; set ", value)
+                  if n == 1:
+                      kind, value = "OCR bundle absent", v
+              elif key.endswith(".test_a_webm_is_dated_by_its_matroska_date") and value.startswith("ffmpeg cannot encode libvpx-vp9 here: "):
+                  kind = "VP9 encoder unavailable"
+                  value = re.sub(r"0x[a-fA-F0-9]{6,16}\b", "<address>", value)
+                  value = re.sub(r"/(?:tmp|home/runner/work/_temp)/[^ '\n\\:]*?/screen\.webm", "<work>/screen.webm", value)
+              return [key, kind, hashlib.sha256(value.encode()).hexdigest()]
+
+
+          class Fixtures(unittest.TestSuite):
+              def _handleClassSetUp(self, test, result):
+                  if test.__class__ is result._previousTestClass:
+                      return super()._handleClassSetUp(test, result)
+                  start = stamp()
+                  try:
+                      return super()._handleClassSetUp(test, result)
+                  finally:
+                      fixtures.append(["class_setup", label(test.__class__), *elapsed(start)])
+
+              def _tearDownPreviousClass(self, test, result):
+                  prev = result._previousTestClass
+                  if not prev or (test is not None and test.__class__ is prev):
+                      return super()._tearDownPreviousClass(test, result)
+                  start = stamp()
+                  try:
+                      return super()._tearDownPreviousClass(test, result)
+                  finally:
+                      fixtures.append(["class_teardown", label(prev), *elapsed(start)])
+
+              def _handleModuleFixture(self, test, result):
+                  prev = self._get_previous_module(result)
+                  module = test.__class__.__module__
+                  if module == prev:
+                      return super()._handleModuleFixture(test, result)
+                  start = stamp()
+                  try:
+                      return super()._handleModuleFixture(test, result)
+                  finally:
+                      fixtures.append(["module_transition", module, *elapsed(start)])
+
+
+          class Outcomes(unittest.TextTestResult):
+              def startTest(self, test):
+                  super().startTest(test)
+                  self.begin = stamp()
+                  self.status = "unknown"
+
+              def stopTest(self, test):
+                  tests.append([test.id(), self.status, *elapsed(self.begin)])
+                  super().stopTest(test)
+
+              def addSuccess(self, test):
+                  self.status = "passed"
+                  super().addSuccess(test)
+
+              def addSkip(self, test, reason):
+                  self.status = "skipped"
+                  super().addSkip(test, reason)
+
+              def addExpectedFailure(self, test, err):
+                  self.status = "expected_failure"
+                  super().addExpectedFailure(test, err)
+
+
+          class ProfileRunner(DiscoverRunner):
+              test_suite = Fixtures
+              setup_test_environment = phase(DiscoverRunner.setup_test_environment)
+              setup_databases = phase(DiscoverRunner.setup_databases)
+              run_checks = phase(DiscoverRunner.run_checks)
+              run_suite = phase(DiscoverRunner.run_suite)
+              teardown_databases = phase(DiscoverRunner.teardown_databases)
+              teardown_test_environment = phase(DiscoverRunner.teardown_test_environment)
+
+              def get_resultclass(self):
+                  if super().get_resultclass() is not None:
+                      raise RuntimeError("A custom result class is already active.")
+                  return Outcomes
+
+              @phase
+              def build_suite(self, *args, **kwargs):
+                  if self.parallel > 1 or DiscoverRunner.test_suite is not unittest.TestSuite:
+                      raise RuntimeError("Expected the standard serial runner.")
+                  suite = super().build_suite(*args, **kwargs)
+                  for case in iter_test_cases(suite):
+                      discovery.append([case.id(), label(case.__class__)])
+                  return suite
+
+              def suite_result(self, suite, result, **kwargs):
+                  failures = super().suite_result(suite, result, **kwargs)
+                  if failures or not result.wasSuccessful():
+                      return failures or 1
+                  expected = Counter(k for k, _ in discovery)
+                  started = Counter(row[0] for row in tests)
+                  if not tests or sum(started.values()) != result.testsRun or started - expected:
+                      raise RuntimeError("Inconsistent discovery and execution counts.")
+                  events = [
+                      [case.id(), hashlib.sha256(str(reason).encode()).hexdigest()]
+                      for case, reason in result.skipped
+                  ]
+                  if any(t[1] == "unknown" for t in tests):
+                      raise RuntimeError("Unrecorded test outcome.")
+                  skipped = {name for name, _ in events}
+                  for key, cls in discovery:
+                      if expected[key] != started[key] and not (
+                          f"setUpClass ({cls})" in skipped or f"setUpModule ({cls.rsplit('.', 1)[0]})" in skipped
+                      ):
+                          raise RuntimeError(f"Discovered case missing from execution: {key}")
+                  output = {
+                      "units": "microseconds, wall then process CPU",
+                      "phases": phases,
+                      "discovery": discovery,
+                      "tests": tests,
+                      "skip_details": [skip_metadata(test.id(), why) for test, why in result.skipped],
+                      "events": events,
+                      "fixtures": fixtures,
+                      "counts": {
+                          "discovered": len(discovery),
+                          "ran": result.testsRun,
+                          "skips": len(result.skipped),
+                          "expected_failures": len(result.expectedFailures),
+                      },
+                  }
+                  with (Path(os.environ["PROFILE_DIR"]) / "tests.json").open("x", encoding="utf8") as f:
+                      json.dump(output, f, separators=(",", ":"))
+                  print("Suite counts", output["counts"], "Phase timings", phases, flush=True)
+                  return failures
+          END_PROBE
+          cat > "$PROBE_DIR/snapshot.py" <<'END_PROBE'
+          """Export covered lines and arcs from the same data file that passed the gate."""
+          import json
+          import os
+          from pathlib import Path
+
+          from coverage import Coverage
+
+          root = Path.cwd().resolve()
+          out = Path(os.environ["PROFILE_DIR"])
+          cov = Coverage()
+          cov.load()
+          data = cov.get_data()
+          if not data.has_arcs() or cov.get_option("report:fail_under") != 91:
+              raise RuntimeError("Lost branch data or the 91 percent gate.")
+          sources = set(cov.get_option("run:source"))
+          rows = {}
+          for name in sorted(data.measured_files()):
+              rel = Path(name).resolve().relative_to(root)
+              if rel.parts[0] not in sources or rel.suffix != ".py":
+                  raise RuntimeError("Unexpected coverage path.")
+              _, statements, excluded, missing, _ = cov.analysis2(name)
+              rows[rel.as_posix()] = dict(
+                  executed=sorted(data.lines(name) or []),
+                  statements=statements,
+                  excluded=excluded,
+                  missing=missing,
+                  arcs=sorted(data.arcs(name) or []),
+              )
+          totals = {key: sum(len(row[key]) for row in rows.values()) for key in ("executed", "statements", "missing", "arcs")}
+          if not rows or not totals["arcs"] or not totals["statements"]:
+              raise RuntimeError("Empty coverage snapshot.")
+          with (out / "coverage.json").open("x", encoding="utf8") as f:
+              json.dump(rows, f, separators=(",", ":"))
+          print("Coverage snapshot", len(rows), "files", totals)
+          # Record the reporter's branch sets beside the original raw arcs.
+          summary_path = out / "run.json"
+          metadata = json.loads(summary_path.read_bytes())
+          details = out / "branches-tmp.json"
+          cov.set_option("report:skip_covered", False)
+          cov.set_option("report:skip_empty", False)
+          cov.json_report(outfile=str(details))
+          measured = json.loads(details.read_bytes())
+          if not measured["meta"]["branch_coverage"]:
+              raise ValueError("Branch tracking is required.")
+          branches = {}
+          for name, item in measured["files"].items():
+              key = Path(name).resolve().relative_to(root).as_posix()
+              if key not in rows or key in branches:
+                  raise ValueError("Unexpected report entry.")
+              branches[key] = {field: sorted(item[field]) for field in ("executed_branches", "missing_branches")}
+          if set(branches) != set(rows):
+              raise ValueError("Missing branch report.")
+          metadata["branch_results"] = branches
+          metadata["coverage_tool"] = measured["meta"]["version"]
+          metadata["branch_total"] = measured["totals"]["num_branches"]
+          metadata["branch_covered"] = measured["totals"]["covered_branches"]
+          metadata["percent_covered"] = measured["totals"]["percent_covered"]
+          summary_path.write_text(json.dumps(metadata, separators=(",", ":")), encoding="utf8")
+          END_PROBE
+          cat > "$PROBE_DIR/split_protocol.py" <<'END_PROBE'
+          """Assign each discovered class to exactly one serial Django process."""
+          from collections import Counter
+          from hashlib import sha256
+          import json
+
+          GROUPS = (
+              ("api.tests.migrations.", "api.tests.jobs.", "api.tests.media_serving."),
+              ("api.tests.users_and_auth.", "api.tests.faces."),
+              ("api.tests.metadata.", "api.tests.infra."),
+          )
+          WORKERS = len(GROUPS) + 1
+
+
+          def owner(label):
+              return next((i for i, prefixes in enumerate(GROUPS) if label.startswith(prefixes)), len(GROUPS))
+
+
+          def digest(value):
+              return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+
+
+          def verify_results(parts, manifests):
+              require(len(parts) == len(manifests) == WORKERS, "Missing or extra worker output.")
+              all_cases, all_ran, events = [], [], []
+              for index, (result, manifest) in enumerate(zip(parts, manifests, strict=True)):
+                  require(manifest["worker"] == index, "Worker identity mismatch.")
+                  cases = result["discovery"]
+                  ran = result["tests"]
+                  counts = result["counts"]
+                  require(cases and ran and all(owner(cls) == index for key, cls in cases), "Unexpected worker assignment.")
+                  require(counts["discovered"] == len(cases) and counts["ran"] == len(ran), "Mismatched worker counts.")
+                  require(counts["skips"] == len(result["events"]), "Mismatched skip count.")
+                  require(Counter(row[0] for row in ran) == Counter(key for key, cls in cases), "Missing or additional result.")
+                  require(all(row[1] in ("passed", "skipped", "expected_failure") for row in ran), "Unexpected outcome.")
+                  all_cases.extend(cases)
+                  all_ran.extend(ran)
+                  events.extend(result["events"])
+              require(len(set(key for key, cls in all_cases)) == len(all_cases), "Duplicated test ID.")
+              fingerprint = digest(sorted(all_cases))
+              require(all(m["discovery"] == fingerprint for m in manifests), "Incomplete or inconsistent discovery.")
+              return {
+                  "discovery_multiset": fingerprint,
+                  "results_multiset": digest(sorted(row[:2] for row in all_ran)),
+                  "skip_reasons": digest(sorted(events)),
+              }
+          END_PROBE
+          cat > "$PROBE_DIR/split_runner.py" <<'END_PROBE'
+          """Each top-level process discovers the entire suite, then executes its part."""
+          import json
+          import os
+          from pathlib import Path
+
+          from coverage import Coverage
+          from django.test.utils import iter_test_cases
+
+          import backend_profile as profile
+          from split_protocol import WORKERS, digest, owner, require
+
+
+          class WorkerRunner(profile.ProfileRunner):
+              def build_suite(self, *args, **kwargs):
+                  index = int(os.environ["PROFILE_WORKER"])
+                  require(0 <= index < WORKERS and self.parallel <= 1, "Expected a serial worker.")
+                  active = Coverage.current()
+                  require(active and active.get_option("run:branch"), "Branch tracing is not active.")
+                  root = Path(os.environ["PROFILE_DIR"])
+                  require(Path(active.get_data().data_filename()).resolve() == root / ".coverage", "Unexpected coverage path.")
+                  full = super().build_suite(*args, **kwargs)
+                  manifest = dict(worker=index, discovery=digest(sorted(profile.discovery)))
+                  selected = []
+                  pairs = []
+                  for case, row in zip(iter_test_cases(full), profile.discovery, strict=True):
+                      require(row[0] == case.id(), "Unexpected discovery order.")
+                      if owner(row[1]) == index:
+                          selected.append(case)
+                          pairs.append(row)
+                  require(selected, "Empty worker.")
+                  with (root / "manifest.json").open("x", encoding="utf8") as dest:
+                      json.dump(manifest, dest)
+                  profile.discovery[:] = pairs
+                  return self.test_suite(selected)
+          END_PROBE
+          cat > "$PROBE_DIR/split_coverage.py" <<'END_PROBE'
+          """Reject missing, overlapping or malformed files and retain every worker arc."""
+          from collections import defaultdict
+          from hashlib import file_digest
+          from pathlib import Path
+
+          from coverage import Coverage, CoverageData
+
+          from split_protocol import WORKERS, require
+
+
+          def arcs(data):
+              require(data.has_arcs(), "Branch coverage missing.")
+              out = {}
+              base = Path.cwd().resolve()
+              for path in data.measured_files():
+                  rel = Path(path).resolve().relative_to(base).as_posix()
+                  require(rel not in out, "Overlapping source aliases.")
+                  out[rel] = set(data.arcs(path) or ())
+              require(any(out.values()), "Empty coverage.")
+              return out
+
+
+          def combine(paths):
+              require(len(paths) == len(set(paths)) == WORKERS, "Invalid coverage file list.")
+              require(not Path(".coverage").exists(), "Stale coverage file.")
+              union = defaultdict(set)
+              expected = []
+              seen = set()
+              for path in paths:
+                  require(path.is_file() and not path.is_symlink() and path.stat().st_size, "Missing or empty coverage file.")
+                  data = CoverageData(basename=str(path))
+                  data.read()
+                  source = arcs(data)
+                  counts = sum(len(a) for a in source.values())
+                  with path.open("rb") as f:
+                      token = file_digest(f, "sha256").digest()
+                  require(token not in seen, "Same coverage file used twice.")
+                  seen.add(token)
+                  for name, items in source.items():
+                      union[name].update(items)
+                  expected.append(counts)
+              cov = Coverage()
+              require(cov.get_option("report:fail_under") == 91, "Coverage gate changed.")
+              cov.combine(data_paths=list(map(str, paths)), strict=True, keep=True)
+              cov.save()
+              check = Coverage()
+              check.load()
+              require(arcs(check.get_data()) == union, "Merged coverage lost or added data.")
+              return cov, expected
+          END_PROBE
+          cat > "$PROBE_DIR/split_measure.py" <<'END_PROBE'
+          """Run independent serial Django commands on one Ubuntu runner."""
+          import json
+          import os
+          from pathlib import Path
+          import resource
+          import subprocess
+          import sys
+          import tempfile
+          from contextlib import ExitStack
+          import time
+
+          from split_coverage import combine
+          from split_protocol import WORKERS, require, verify_results
+
+          D = Path(__file__).resolve().parent
+          COMMAND = [
+              sys.executable, "-m", "coverage", "run", "manage.py", "test", "api.tests", "nextcloud",
+              "--timing", "--durations", "0", "--testrunner", "split_runner.WorkerRunner",
+          ]
+
+
+          def child_env(index, root, tmp):
+              root.mkdir()
+              for name in ("data", "logs", "protected_media", "home"):
+                  (root / name).mkdir()
+              env = os.environ.copy()
+              env.update(
+                  PROFILE_DIR=str(root), PROFILE_WORKER=str(index),
+                  BASE_DATA=str(root), BASE_LOGS=str(root / "logs"),
+                  HOME=str(root / "home"), XDG_CACHE_HOME=str(root / "home" / ".cache"),
+                  TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
+                  PYTHONPATH=os.pathsep.join(filter(None, (str(D), env.get("PYTHONPATH")))),
+                  COVERAGE_FILE=str(root / ".coverage"), NO_COVERAGE="1",
+              )
+              return env
+
+
+          def family_rss():
+              waiting = {os.getpid()}
+              done = set()
+              total = 0
+              while waiting:
+                  pid = waiting.pop()
+                  if pid in done:
+                      continue
+                  done.add(pid)
+                  proc = Path("/proc") / str(pid)
+                  try:
+                      total += int((proc / "statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") // 1024
+                      for f in (proc / "task").glob("*/children"):
+                          waiting.update(map(int, f.read_text().split()))
+                  except (OSError, IndexError):
+                      continue
+              return total
+
+
+          def run_jobs(roots, temps):
+              active, done = {}, {}
+              peak = samples = 0
+              try:
+                  for index, root in enumerate(roots):
+                      started = time.perf_counter()
+                      proc = subprocess.Popen(COMMAND, env=child_env(index, root, temps[index]))
+                      active[index] = (started, proc)
+                  while active:
+                      peak = max(peak, family_rss())
+                      samples += 1
+                      for i, (started, proc) in list(active.items()):
+                          if proc.poll() is not None:
+                              done[i] = dict(worker=i, status=proc.returncode, wall_s=time.perf_counter() - started)
+                              del active[i]
+                              print("Completed", done[i], flush=True)
+                      if active:
+                          time.sleep(0.5)
+              finally:
+                  for _, proc in active.values():
+                      proc.wait()
+              records = [done[i] for i in range(len(roots))]
+              require(all(row["status"] == 0 for row in records), "A Django command failed.")
+              return records, peak, samples
+
+
+          def collect(roots, records):
+              parts = [json.loads((root / "tests.json").read_bytes()) for root in roots]
+              manifests = [json.loads((root / "manifest.json").read_bytes()) for root in roots]
+              fingerprints = verify_results(parts, manifests)
+              cov, counts = combine([root / ".coverage" for root in roots])
+              for record, count in zip(records, counts, strict=True):
+                  record["arcs"] = count
+              cov.html_report()
+              cov.report()
+              return dict(results=parts, manifests=manifests, identities=fingerprints, workers=records)
+
+
+          def main():
+              out = Path(os.environ["PROFILE_DIR"])
+              cpus = len(os.sched_getaffinity(0))
+              memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+              require(cpus >= WORKERS and memory >= 10 * 1024 ** 3, "Insufficient runner capacity.")
+              require(not sys.flags.optimize and sys.version_info[:2] == (3, 14), "Unexpected Python configuration.")
+              require(os.environ["DJANGO_SETTINGS_MODULE"] == "librephotos.settings.test_sqlite", "Expected SQLite.")
+              require(not {"NO_COVERAGE", "COVERAGE_FILE"} & os.environ.keys(), "Unexpected coverage override.")
+              require(not Path(".coverage").exists() and not any(out.iterdir()), "Stale test output.")
+              begin = time.perf_counter()
+              with tempfile.TemporaryDirectory(prefix="lp-", dir="/tmp") as temp:
+                  roots = [Path(temp) / str(i) for i in range(WORKERS)]
+                  with ExitStack() as stack:
+                      # Media permission tests require a traversable parent for the simulated web user.
+                      temps = []
+                      for _ in roots:
+                          private = tempfile.TemporaryDirectory(prefix="lp-test-", dir="/tmp")
+                          tmp = Path(stack.enter_context(private))
+                          tmp.chmod(0o711)
+                          temps.append(tmp)
+                      records, peak, samples = run_jobs(roots, temps)
+                  job_time = time.perf_counter() - begin
+                  test_output = collect(roots, records)
+                  with (out / "tests.json").open("x", encoding="utf8") as f:
+                      json.dump(test_output, f, separators=(",", ":"))
+              elapsed = time.perf_counter() - begin
+              usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+              overhead = resource.getrusage(resource.RUSAGE_SELF)
+              stats = dict(
+                  elapsed_seconds=elapsed, job_seconds=job_time,
+                  user_seconds=usage.ru_utime + overhead.ru_utime, system_seconds=usage.ru_stime + overhead.ru_stime,
+                  max_child_rss_kib=usage.ru_maxrss, sampled_family_rss_kib=peak, samples=samples,
+                  cpus=cpus, memory_bytes=memory, python=sys.version.split()[0],
+                  base=os.environ["PROFILE_BASE"], run=os.environ["GITHUB_RUN_ID"],
+              )
+              print("Command measurements", stats, flush=True)
+              with (out / "run.json").open("x", encoding="utf8") as f:
+                  json.dump(stats, f)
+              subprocess.run(["git", "diff", "--exit-code", "--quiet", "HEAD", "--", ":/"], check=True)
+
+
+          if __name__ == "__main__":
+              main()
+          END_PROBE
+          cat > "$PROBE_DIR/split_match.py" <<'END_PROBE'
+          """Check the one fixed revision against the captured serial results."""
+          import json
+          from pathlib import Path
+          import sys
+
+          from split_protocol import digest, require, verify_results
+
+          EXPECTED = {
+              "discovery_multiset": "ca559d0bacabc10d44e3f967c5b7409a2cc633a3a7c32dfeea4e0fe106627cd0",
+              "results_multiset": "3df398a37dbdd16dc29403491f1b575ad01b8754f835d914eebe40bea5631727",
+              "skip_reasons": "820176c66bf3f428cde884a5f4e8ba1bb0bf973c18ba52843b4e0193b02e844f",
+              "coverage": "bed1b66b05b69910fbef5ed94e5f5b71e41dc9f0503c320f2e2a08981c8d5c06",
+          }
+
+
+          def coverage_id(rows):
+              files = []
+              for path, row in sorted(rows.items()):
+                  counts = {key: len(row[key]) for key in ("executed", "statements", "excluded", "missing", "arcs")}
+                  files.append(dict(path=path, **counts, fingerprint=digest(row)))
+              return digest(files)
+
+
+          def check_capture(directory):
+              tests = json.loads((directory / "tests.json").read_bytes())
+              markers = verify_results(tests["results"], tests["manifests"])
+              require(markers == tests["identities"], "Inconsistent test records.")
+              markers["coverage"] = coverage_id(json.loads((directory / "coverage.json").read_bytes()))
+              mismatches = []
+              for key, expected in EXPECTED.items():
+                  print(key, "match" if markers[key] == expected else "mismatch", markers[key])
+                  if markers[key] != expected:
+                      mismatches.append(key)
+              require(not mismatches, "Differences from serial run 52072221296: " + ", ".join(mismatches))
+
+
+          if __name__ == "__main__":
+              check_capture(Path(sys.argv[1]))
+          END_PROBE
+          python "$PROBE_DIR/split_measure.py"
+
+      - name: Coverage gate (fail_under in apps/backend/.coveragerc)
+        if: ${{ matrix.python == '3.14' }}
+        working-directory: apps/backend
+        run: |
+          . .venv/bin/activate
+          coverage report
+
+      - name: Type check (no new errors vs mypy-baseline.txt)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.python == '3.14' }}
+        working-directory: apps/backend
+        env:
+          BASE_LOGS: /tmp/librephotos/logs
+          BASE_DATA: /tmp/librephotos
+          SECRET_KEY: test-secret-key
+        run: |
+          . .venv/bin/activate
+          BASE=""
+          if [ -n "$GITHUB_BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF"
+            BASE="--base-ref origin/$GITHUB_BASE_REF"
+          fi
+          python scripts/typecheck.py $BASE
+      - name: Export branch and line coverage
+        working-directory: apps/backend
+        run: |
+          . .venv/bin/activate
+          export PROFILE_DIR="$RUNNER_TEMP/backend-results"
+          python "$RUNNER_TEMP/backend-measurements/snapshot.py"
+          test -s "$PROFILE_DIR/run.json"
+          test -s "$PROFILE_DIR/tests.json"
+          test -s "$PROFILE_DIR/coverage.json"
+
+      - name: Upload measurements
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backend-suite-paired
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/backend-results/run.json
+            ${{ runner.temp }}/backend-results/tests.json
+            ${{ runner.temp }}/backend-results/coverage.json
+
+      - name: Compare test IDs, outcomes, skip reasons, lines and arcs with the serial run
+        working-directory: apps/backend
+        run: |
+          . .venv/bin/activate
+          python "$RUNNER_TEMP/backend-measurements/split_match.py" "$RUNNER_TEMP/backend-results"
