@@ -116,7 +116,19 @@ function runOne(tool, root, check) {
   const cwd = join(root, dirname(check.spec));
   const args = [...tool.prefix, "-json", "-config", relative(cwd, join(root, check.config)), relative(cwd, join(root, check.spec))];
   return new Promise((resolve) => {
-    const child = spawn(tool.command, args, { cwd, env: tool.env, shell: tool.shell, timeout: TIMEOUT_MS });
+    const child = spawn(tool.command, args, { cwd, env: tool.env, shell: tool.shell });
+    if (child.pid) {
+      const deadline = setTimeout(() => {
+        try {
+          child.kill();
+        } catch (error) {
+          child.emit("error", error);
+        }
+      }, TIMEOUT_MS);
+      const release = () => clearTimeout(deadline);
+      child.once("exit", release);
+      child.once("close", release);
+    }
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => (stdout += chunk));

@@ -34,3 +34,7 @@ htmlcov/
 # Cygwin/MSYS crash dumps
 *.stackdump
 verification/**/private/
+
+AGENTS.md
+.Codex/
+settings.local.json
