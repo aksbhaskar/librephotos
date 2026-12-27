@@ -16,11 +16,73 @@ jobs:
     timeout-minutes: 15
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out the event merge
+        id: first
+        continue-on-error: true
+        uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Check complete linear history
+        if: steps.first.outcome == 'success'
+        id: shape
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+          if head=$(git rev-parse --verify HEAD) &&
+             [[ "$head" == "$GITHUB_SHA" ]] &&
+             parents=$(git show -s --format=%P HEAD) &&
+             [[ "$parents" == "$BASE_SHA $PR_HEAD_SHA" ]] &&
+             current_tree=$(git rev-parse --verify 'HEAD^{tree}') &&
+             proposed_tree=$(git rev-parse --verify "$PR_HEAD_SHA^{tree}") &&
+             [[ "$current_tree" == "$proposed_tree" ]] &&
+             git merge-base --is-ancestor "$BASE_SHA" "$PR_HEAD_SHA" &&
+             merges=$(git rev-list --count --merges "$BASE_SHA..$PR_HEAD_SHA") &&
+             [[ "$merges" == 0 ]] &&
+             base=$(git merge-base "$BASE_SHA" HEAD) &&
+             [[ "$base" == "$BASE_SHA" ]] &&
+             keys=$(git config --local --name-only --list) &&
+             [[ "$keys" != *.promisor* && "$keys" != *extensions.partialclone* ]] &&
+             git fsck --connectivity-only --no-dangling --no-reflogs HEAD &&
+             files=$(git ls-files -v) &&
+             [[ -n "$files" && ! "$files" =~ (^|$'\n')[^H] ]] &&
+             dirty=$(git status --porcelain) &&
+             [[ -z "$dirty" ]]
+          then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Recover full history for the same event
+        if: steps.shape.outputs.complete != 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Require a usable checkout
+        id: history
+        shell: bash
+        env:
+          COMPLETE: ${{ steps.shape.outputs.complete }}
+        run: |
+          if [[ "$COMPLETE" == true ]]; then exit 0; fi
+          set -euo pipefail
+          export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
+          head=$(git rev-parse --verify HEAD)
+          [[ "$head" == "$GITHUB_SHA" ]]
+          shallow=$(git rev-parse --is-shallow-repository)
+          [[ "$shallow" == false ]]
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          keys=$(git config --local --name-only --list)
+          [[ "$keys" != *.promisor* && "$keys" != *extensions.partialclone* ]]
+          git fsck --connectivity-only --no-dangling --no-reflogs HEAD
+          files=$(git ls-files -v)
+          [[ -n "$files" && ! "$files" =~ (^|$'\n')[^H] ]]
+          dirty=$(git status --porcelain)
+          [[ -z "$dirty" ]]
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
@@ -36,11 +98,11 @@ jobs:
       - name: no comments on added lines
         run: node scripts/check-conventions.mjs --only comments --base "$BASE_SHA"
       - name: docs change with every source change
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.history.outcome == 'success' }}
         run: node scripts/check-conventions.mjs --only docs --base "$BASE_SHA"
       - name: verification change with every stateful change
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.history.outcome == 'success' }}
         run: node scripts/check-conventions.mjs --only verification --base "$BASE_SHA"
       - name: no translated locale edited outside Weblate
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.history.outcome == 'success' }}
         run: node scripts/check-conventions.mjs --only locales --base "$BASE_SHA"
