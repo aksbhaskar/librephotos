@@ -1,0 +1,236 @@
+name: Compare npm install cache behavior
+
+on:
+  push:
+    branches: [experiment/conventions-npm-cache]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/experiment/conventions-npm-cache' &&
+      github.repository == 'aksbhaskar/librephotos' &&
+      github.repository_owner == 'aksbhaskar' &&
+      github.actor == 'aksbhaskar' &&
+      github.triggering_actor == 'aksbhaskar'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Prepare Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.0'
+          package-manager-cache: false
+      - name: Prepare Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Check out the reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 'a0cf754263095fcd4091b4bb6f4b759e537df4b7'
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Measure installs and verify results
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import resource
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          base = "a0cf754263095fcd4091b4bb6f4b759e537df4b7"
+          lock = "cdd0ebf045af7bcf1480c5a865fb9150ce61bb9e"
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          container = temp / "npm-pairs"
+          container.mkdir()
+          report = temp / "npm-cache-trials.json"
+          order = ("CW", "WC", "CW", "WC", "CW", "WC")
+          state = dict(revision=base, lock=lock, order=order, trials=[], status="incomplete")
+
+
+          def check(ok, reason):
+              if not ok:
+                  raise RuntimeError(reason)
+
+
+          def save():
+              report.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf8")
+
+
+          def cpu():
+              usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+              return usage.ru_utime + usage.ru_stime
+
+
+          def call(cwd, env, *cmd):
+              proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=100)
+              check(proc.returncode == 0, f"{cmd[0]} exit {proc.returncode}")
+              return proc.stdout.decode("utf8", "replace").strip()
+
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def describe(root, dependencies):
+              total = count = 0
+              entire = hashlib.sha256()
+              for loc, dirs, files in os.walk(root, followlinks=False):
+                  dirs.sort()
+                  local = Path(loc).relative_to(root)
+                  if ".git" in dirs:
+                      dirs.remove(".git")
+                  if dependencies and "node_modules" not in local.parts:
+                      continue
+                  for name in sorted([*files, *(x for x in dirs if (Path(loc) / x).is_symlink())]):
+                      path = Path(loc) / name
+                      info = path.lstat()
+                      count += 1
+                      total += info.st_size
+                      if stat.S_ISLNK(info.st_mode):
+                          target = path.resolve(strict=True)
+                          check(dependencies and target.is_relative_to(root), "unexpected link")
+                          data = str(target.relative_to(root)).encode()
+                      else:
+                          check(stat.S_ISREG(info.st_mode), "unexpected entry")
+                          data = path.read_bytes()
+                      entry = [str(local / name), info.st_mode, digest(data)]
+                      entire.update(json.dumps(entry).encode() + b"\n")
+              check(total > 0 and count > 0, "no cache or dependency files")
+              return dict(bytes=total, count=count, sha256=entire.hexdigest())
+
+
+          def trial(label, arm):
+              check(shutil.disk_usage(temp).free > 3_000_000_000, "runner space")
+              here = container / label
+              here.mkdir()
+              home = here / "home"
+              home.mkdir()
+              root = here / "src"
+              cache = here / "cache"
+              env = {
+                  "PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C.UTF-8",
+                  "CI": "true", "GITHUB_ACTIONS": "true", "PYTHON": sys.executable,
+                  "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+                  "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+                  "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+                  "NPM_CONFIG_CACHE": str(cache)
+              }
+              call(workspace, env, "git", "worktree", "add", "--detach", str(root), base)
+              check(call(root, env, "git", "rev-parse", "HEAD") == base, "revision changed")
+              check(call(root, env, "git", "hash-object", "package-lock.json") == lock, "lock changed")
+              check(not (root / "node_modules").exists() and not cache.exists(), "directory reused")
+              probes = dict(env, NPM_CONFIG_LOGS_DIR=str(here / "preflight"))
+              which = call(root, probes, "npm", "config", "get", "cache")
+              check(Path(which).resolve() == cache, "cache path mismatch")
+              check(not (cache / "_cacache").exists(), "already primed")
+              check(not any(root.rglob("node_modules")), "already installed")
+              check(call(root, env, "git", "hash-object", "package.json") == "eaceb3cf98ea936782de4ec3f40ab3705c06218c", "workspace changed")
+              check(call(root, env, "git", "hash-object", "packages/api-client/package.json") ==
+                    "da320d622d7122ff71b77f7baf674ce2351ed83c", "package changed")
+              check(not call(root, env, "git", "status", "--porcelain"), "working tree changed")
+              if label == "seed":
+                  state["node"] = call(root, env, "node", "--version")
+                  state["npm"] = call(root, probes, "npm", "--version")
+                  state["python"] = sys.version.split()[0]
+                  state["tree"] = call(root, env, "git", "rev-parse", "HEAD^{tree}")
+                  check(state["node"] == "v26.15.0" and state["npm"] == "11.21.3", "toolchain changed")
+                  check(sys.version_info[:2] == (3, 14), "Python changed")
+              check(call(root, env, "git", "rev-parse", "HEAD^{tree}") ==
+                    "7cc4cffd53e1487490377f3f5045f1e91da93bf0", "tree changed")
+              before = 0
+              if arm == "W":
+                  ref = state["trials"][1 if label == "retry" else 0]
+                  source = container / ref["label"] / "cache"
+                  shutil.copytree(source, cache, symlinks=True, dirs_exist_ok=True)
+                  check(describe(cache, False) == ref["cache"], "invalid warm copy")
+                  before = ref["cache"]["bytes"]
+              old = set(cache.glob("_logs/*"))
+              row = dict(label=label, arm=arm, cache_before=before)
+              state["trials"].append(row)
+              start = time.monotonic()
+              initial = cpu()
+              try:
+                  proc = subprocess.run(["npm", "ci", "--workspace", "packages/api-client", "--ignore-scripts"],
+                                        env=env, cwd=root, capture_output=True, timeout=120)
+              except subprocess.TimeoutExpired:
+                  row.update(seconds=time.monotonic() - start, cpu=cpu() - initial, error="timeout")
+                  save()
+                  raise RuntimeError("install timeout") from None
+              row.update(seconds=time.monotonic() - start, cpu=cpu() - initial, code=proc.returncode)
+              output = proc.stdout.decode("utf8", "replace").strip()
+              logs = set(cache.glob("_logs/*")) - old
+              evidence = [s.lower() for f in logs if f.is_file() and not f.is_symlink()
+                          for s in f.read_text(errors="replace").splitlines()]
+              row.update(log_files=len(logs), debug_lines=len(evidence), logs_available=bool(evidence))
+              row["requests"] = {k: sum(k in line for line in evidence) for k in
+                                 ("cache hit", "cache miss", "cache revalidated", "cache updated", "attempt 2", "attempt 3")}
+              save()
+              check(proc.returncode == 0, "install failed")
+              match = re.search(r"\badded (\d+) packages?\b", output)
+              check(match is not None, "unexpected install output")
+              row["packages"] = int(match.group(1))
+              row["output_hash"] = digest(re.sub(r"\b\d+(?:\.\d+)?(?:ms|s|m)\b", "TIME", output).encode())
+              warnings = sorted(s.replace(str(root), "PROJECT") for s in
+                                proc.stderr.decode("utf8", "replace").splitlines() if re.match("^npm warn", s, re.I))
+              row["warning_count"] = len(warnings)
+              row["warning_hash"] = digest(json.dumps(warnings).encode())
+              row["cache"] = describe(cache, False)
+              row["payload"] = describe(root, True)
+              row["typescript"] = call(root, env, "node", "-p", "require('typescript/package.json').version")
+              check(row["typescript"] == "6.0.3", "TypeScript changed")
+              entry = Path(call(root, env, "node", "-p", "require.resolve('typescript')")).resolve()
+              row["entry"] = str(entry.relative_to(root))
+              save()
+              now = time.monotonic()
+              tests = call(root, env, "node", "--test", "--test-reporter=tap", "scripts/check-conventions.test.mjs",
+                           "scripts/check-changed.test.mjs")
+              row["test_seconds"] = time.monotonic() - now
+              stats = {k: int(n) for k, n in re.findall(
+                  r"(?m)^# (tests|suites|pass|fail|cancelled|skipped|todo) +(\d+)[ \t]*$", tests)}
+              check(set(stats) == set("tests suites pass fail cancelled skipped todo".split()), "TAP totals")
+              names = [s.strip().replace(str(root), "PROJECT") for s in tests.splitlines()
+                       if s.strip().startswith("# Subtest:") or " # SKIP" in s or " # TODO" in s]
+              check(len(names) >= stats["tests"] > 0, "TAP names")
+              row["test_hash"] = digest(json.dumps(sorted(names)).encode())
+              row["tests"] = stats
+              check(stats.get("pass", 0) > 0 and stats.get("fail") == stats.get("cancelled") == 0,
+                    "unexpected test summary")
+              check(not call(root, env, "git", "status", "--porcelain"), "tracked content changed")
+              print(label, row["packages"], stats["pass"], round(row["seconds"], 3), flush=True)
+              save()
+
+
+          save()
+          trial("seed", "C")
+          for index, pair in enumerate(order, 1):
+              for arm in pair:
+                  trial(f"pair{index}{arm}", arm)
+          trial("retry", "W")
+          for field in ("tests", "test_hash", "packages", "payload", "typescript", "entry", "output_hash", "warning_hash"):
+              check(all(row[field] == state["trials"][0][field] for row in state["trials"]), f"drift in {field}")
+          state["status"] = "complete"
+          save()
+          PY
+      - name: Retain aggregate timings and fingerprints
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npm-cache-trial-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-cache-trials.json
+          if-no-files-found: error
+          retention-days: 7
