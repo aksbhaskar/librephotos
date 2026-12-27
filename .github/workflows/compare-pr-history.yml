@@ -1,0 +1,365 @@
+name: Compare PR checkout histories
+
+on:
+  push:
+    branches: [experiment/verify-pr-history]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  compare:
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/experiment/verify-pr-history' &&
+      github.repository == 'aksbhaskar/librephotos' &&
+      github.repository_owner == 'aksbhaskar' &&
+      github.actor == 'aksbhaskar' &&
+      github.triggering_actor == 'aksbhaskar'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Prepare Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Prepare Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Confirm the reviewed pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/verify-history.py" <<'END_SCRIPT'
+          """Measure checkout, restoration and existing gates on one pinned pull request."""
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import time
+
+          EVENT = {'pr': 10, 'merge': '1b5929ecfcf246e0b45bbcad4e1e87673302edaa', 'base': '361d8a01a9f2222a945cc35a6e88281f49e778c2', 'head': '903833d3f9ad5787cc6d6882f0d95729c2aaa65b', 'checkout': '3d3c42e5aac5ba805825da76410c181273ba90b1', 'node': '8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce', 'python': '6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', 'upload': 'cf430e030ddbb5b0abf93d22962f4752f3646cd9'}
+          ADMIT = 'set -euo pipefail\nexport GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1\nif head=$(git rev-parse --verify HEAD) &&\n   [[ "$head" == "$GITHUB_SHA" ]] &&\n   parents=$(git show -s --format=%P HEAD) &&\n   [[ "$parents" == "$BASE_SHA $PR_HEAD_SHA" ]] &&\n   current_tree=$(git rev-parse --verify \'HEAD^{tree}\') &&\n   proposed_tree=$(git rev-parse --verify "$PR_HEAD_SHA^{tree}") &&\n   [[ "$current_tree" == "$proposed_tree" ]] &&\n   git merge-base --is-ancestor "$BASE_SHA" "$PR_HEAD_SHA" &&\n   merges=$(git rev-list --count --merges "$BASE_SHA..$PR_HEAD_SHA") &&\n   [[ "$merges" == 0 ]] &&\n   base=$(git merge-base "$BASE_SHA" HEAD) &&\n   [[ "$base" == "$BASE_SHA" ]] &&\n   keys=$(git config --local --name-only --list) &&\n   [[ "$keys" != *.promisor* && "$keys" != *extensions.partialclone* ]] &&\n   git fsck --connectivity-only --no-dangling --no-reflogs HEAD &&\n   files=$(git ls-files -v) &&\n   [[ -n "$files" && ! "$files" =~ (^|$\'\\n\')[^H] ]] &&\n   dirty=$(git status --porcelain) &&\n   [[ -z "$dirty" ]]\nthen\n  echo "complete=true" >> "$GITHUB_OUTPUT"\nfi\n'
+          FALLBACK = 'set -euo pipefail\nexport GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1\nhead=$(git rev-parse --verify HEAD)\n[[ "$head" == "$GITHUB_SHA" ]]\nshallow=$(git rev-parse --is-shallow-repository)\n[[ "$shallow" == false ]]\ngit merge-base --is-ancestor "$BASE_SHA" HEAD\nkeys=$(git config --local --name-only --list)\n[[ "$keys" != *.promisor* && "$keys" != *extensions.partialclone* ]]\ngit fsck --connectivity-only --no-dangling --no-reflogs HEAD\nfiles=$(git ls-files -v)\n[[ -n "$files" && ! "$files" =~ (^|$\'\\n\')[^H] ]]\ndirty=$(git status --porcelain)\n[[ -z "$dirty" ]]\n'
+          ORDER = ("full_a", "short_a", "short_b", "full_b", "recover")
+          RULES = ("comments", "docs", "verification", "locales")
+          TEMP = Path(os.environ["RUNNER_TEMP"]).resolve()
+          WORK = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          REPORT = TEMP / "pr-history.json"
+          STATE = TEMP / "phases.json"
+          BASE = EVENT["base"]
+          MERGE = EVENT["merge"]
+          HEAD = EVENT["head"]
+          REPO = "aksbhaskar/librephotos"
+          CLOCK = time.monotonic
+          START = CLOCK()
+
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+
+          def save():
+              require(not STATE.is_symlink(), "Invalid timing file")
+              STATE.write_text(json.dumps(state, sort_keys=True) + "\n")
+
+
+          def digest(blob):
+              return sha256(blob).hexdigest()
+
+
+          def pinned():
+              response = subprocess.run(
+                  ["gh", "api", "--method", "GET", f"repos/{REPO}/pulls/{EVENT['pr']}"],
+                  check=True, stdout=subprocess.PIPE, timeout=30
+              )
+              value = json.loads(response.stdout)
+              require(value["base"]["repo"]["full_name"] == REPO
+                      and value["head"]["repo"]["full_name"] == REPO
+                      and value["number"] == EVENT["pr"] and value["state"] == "open"
+                      and value["merge_commit_sha"] == MERGE and value["base"]["sha"] == BASE
+                      and value["head"]["sha"] == HEAD, "The target pull request changed")
+
+
+          def child_env(label):
+              home = TEMP / ("home-" + label)
+              home.mkdir(exist_ok=True)
+              return {
+                  "PATH": os.environ["PATH"], "HOME": str(home),
+                  "CI": "true", "GITHUB_ACTIONS": "true", "PYTHON": sys.executable,
+                  "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+                  "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+                  "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+                  "npm_config_cache": str(TEMP / ("npm-" + label)),
+                  "LANG": "C.UTF-8"
+              }
+
+
+          def command(*args, codes=(0,), timeout=90, env=None):
+              run = subprocess.run(args, cwd=root, env=env or clean, capture_output=True, timeout=timeout)
+              require(run.returncode in codes, f"{args[0]} failed ({run.returncode}) in {label}")
+              return run
+
+
+          def git(*args):
+              return command("git", "--no-lazy-fetch", *args).stdout
+
+
+          def identities(shallow):
+              require(root.resolve().parent == WORK and not root.is_symlink(), "Invalid directory")
+              directory = root / ".git"
+              require(directory.is_dir() and not directory.is_symlink(), "Invalid git directory")
+              require(not (directory / "objects/info/alternates").exists(), "Shared objects")
+              require(not (directory / "info/grafts").exists(), "Unexpected grafts")
+              require(git("rev-parse", "HEAD").decode().strip() == MERGE, "Merge SHA changed")
+              raw = git("cat-file", "commit", MERGE).split(b"\n\n", 1)[0]
+              parents = [line[7:] for line in raw.splitlines() if line.startswith(b"parent ")]
+              require(parents == [BASE.encode(), HEAD.encode()], "Different merge parents")
+              is_shallow = git("rev-parse", "--is-shallow-repository").strip()
+              require(is_shallow == (b"true" if shallow else b"false"), "Unexpected history depth")
+              keys = git("config", "--local", "--name-only", "--list").lower().splitlines()
+              require(not any(b"extraheader" in key or key.startswith((b"credential.", b"include"))
+                              for key in keys), "Unexpected local credentials")
+              origin = git("remote", "get-url", "origin").decode().strip().removesuffix(".git")
+              require(origin == "https://github.com/" + REPO, "Unexpected origin")
+
+
+          def validate(short):
+              begin = CLOCK()
+              marker = TEMP / ("admitted-" + label)
+              require(not marker.exists(), "Stale decision")
+              env = dict(clean, BASE_SHA=BASE, PR_HEAD_SHA=HEAD, GITHUB_SHA=MERGE, GITHUB_OUTPUT=str(marker))
+              trace = TEMP / ("trace-" + label + ("-short" if short else "-full"))
+              require(not trace.exists(), "Unexpected prior trace")
+              env["GIT_TRACE2_EVENT"] = str(trace)
+              command("bash", "--noprofile", "--norc", "-c", ADMIT if short else FALLBACK, env=env)
+              admitted = marker.exists()
+              require(not admitted or (short and marker.read_bytes() == b"complete=true\n"), "Bad decision")
+              row["admit_s" if short else "full_validation_s"] = CLOCK() - begin
+              if (not short or admitted) and trace.is_file():
+                  events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+                  ids = {item["sid"] for item in events if item["event"] == "start"
+                         and item["argv"][1:2] == ["fsck"]}
+                  durations = [item["t_abs"] for item in events
+                               if item["event"] == "exit" and item["sid"] in ids and item["code"] == 0]
+                  row["fsck_s"] = durations[0] if len(durations) == 1 else None
+              return admitted
+
+
+          def inventory():
+              begin = CLOCK()
+              pack = root / ".git/objects/pack"
+              tracked = git("ls-files", "-z")
+              changed = git("diff", "--no-color", "--no-ext-diff", "--find-renames", "--name-status", "-z", BASE)
+              require(not git("status", "--porcelain"), "Dirty checkout")
+              row.update(pack_bytes=sum(p.stat().st_size for p in pack.glob("*.pack")),
+                         tracked=tracked.count(b"\0"), tracked_sha256=digest(tracked),
+                         paths_sha256=digest(changed), tree=git("rev-parse", "HEAD^{tree}").decode().strip())
+              row["inventory_s"] = CLOCK() - begin
+
+
+          def checks():
+              cache = Path(clean["npm_config_cache"])
+              require(not cache.exists() and not (root / "node_modules").exists(), "Warm install")
+              start = CLOCK()
+              command("npm", "ci", "--workspace", "packages/api-client", "--ignore-scripts", timeout=120)
+              row["install_s"] = CLOCK() - start
+              test = CLOCK()
+              tests = command("node", "--test", "scripts/check-conventions.test.mjs",
+                              "scripts/check-changed.test.mjs", codes=(0, 1))
+              row["test_s"] = CLOCK() - test
+              row["test_code"] = tests.returncode
+              row["rules"] = {}
+              for name in RULES:
+                  started = CLOCK()
+                  gate = command("node", "scripts/check-conventions.mjs", "--only", name, "--base", BASE,
+                                 codes=(0, 1))
+                  row["rules"][name] = dict(code=gate.returncode, seconds=CLOCK() - started,
+                                             sha256=digest(gate.stdout + b"\0" + gate.stderr))
+              row["gates_s"] = CLOCK() - start
+              replay = CLOCK()
+              output = command("node", "scripts/check-conventions.mjs", "--base", BASE, "--json", codes=(0, 1))
+              result = json.loads(output.stdout)
+              require(set(result) == set(RULES) and not result["comments"]["errors"], "Incomplete diagnostics")
+              failed = [bool(result["comments"]["violations"])] + [bool(result[k]) for k in RULES[1:]]
+              require(failed == [bool(row["rules"][k]["code"]) for k in RULES]
+                      and any(failed) == bool(output.returncode), "Different rule results")
+              row["json_sha256"] = digest(json.dumps(result, sort_keys=True).encode())
+              row["diagnostics_s"] = CLOCK() - replay
+              require(not git("status", "--porcelain"), "Checks left untracked or edited files")
+
+
+          def summarize():
+              require(list(sorted(rows)) == list(sorted(ORDER)), "Missing samples")
+              fingerprints = []
+              for name in ORDER:
+                  sample = rows[name]
+                  require(sample["phase"] == "done", "Missing checks")
+                  outputs = [(sample["rules"][k]["code"], sample["rules"][k]["sha256"]) for k in RULES]
+                  fingerprints.append([sample[k] for k in ("tracked_sha256", "paths_sha256", "tree",
+                                      "test_code", "json_sha256")] + outputs)
+              equal = all(value == fingerprints[0] for value in fingerprints)
+              passed = all(sample["test_code"] == 0 and not any(rule["code"] for rule in sample["rules"].values())
+                           for sample in rows.values())
+              state.update(parity=equal, all_pass=passed, elapsed_s=CLOCK() - state["begin"])
+              del state["begin"]
+              for name in ORDER:
+                  sample = rows[name]
+                  print(name, "checkout", round(sample["checkout_s"], 3), "s, checkout plus validation",
+                        round(sample["proposed_checkout_s"], 3), "s, including install and tests",
+                        round(sample["estimated_work_s"], 3), "s")
+              require(not REPORT.exists() and not REPORT.is_symlink(), "Invalid report path")
+              REPORT.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+              print("Diagnostic equality", equal, "tests and gates passed", passed)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+                  print("passed=" + ("true" if passed and equal else "false"), file=stream)
+
+
+          phase = sys.argv[1]
+          if phase == "init":
+              require(not STATE.exists(), "Unexpected prior timings")
+              pinned()
+              state = dict(event=EVENT, begin=START, runs={})
+              save()
+              raise SystemExit
+          state = json.loads(STATE.read_bytes())
+          require(state["event"] == EVENT, "Target changed")
+          rows = state["runs"]
+          if phase == "finish":
+              pinned()
+              summarize()
+              raise SystemExit
+          label = sys.argv[2]
+          require(label in ORDER, "Unknown arm")
+          root = WORK / label
+          clean = child_env(label)
+          if phase == "before":
+              require(not root.exists() and label == ORDER[len(rows)], "Reused or unexpected checkout")
+              rows[label] = dict(begin=CLOCK(), phase="fetch")
+              save()
+              raise SystemExit
+          row = rows[label]
+          require(phase == row["phase"], "Unexpected phase")
+          if phase == "fetch":
+              row["checkout_s"] = START - row.pop("begin")
+              short = not label.startswith("full")
+              identities(short)
+              row["identity_s"] = CLOCK() - START
+              admitted = validate(short)
+              require(admitted == label.startswith("short"), "Unexpected admission result")
+              if label == "recover":
+                  row["objects_inode"] = (root / ".git/objects").stat().st_ino
+                  row["phase"] = "restore"
+                  row["begin"] = CLOCK()
+                  save()
+                  raise SystemExit
+          else:
+              require(label == "recover" and phase == "restore", "Unexpected recovery")
+              row["restore_s"] = START - row.pop("begin")
+              identities(False)
+              row["same_object_directory"] = row.pop("objects_inode") == (root / ".git/objects").stat().st_ino
+              row["restore_identity_s"] = CLOCK() - START
+              validate(False)
+          inventory()
+          checks()
+          row["proposed_checkout_s"] = row["checkout_s"] + row.get("admit_s", 0)
+          if label == "recover":
+              row["proposed_checkout_s"] += row["restore_s"] + row["full_validation_s"]
+          row["estimated_work_s"] = row["proposed_checkout_s"] + row["gates_s"]
+          row["phase"] = "done"
+          save()
+          END_SCRIPT
+          python -I -B "$RUNNER_TEMP/verify-history.py" init
+      - name: Start timing full_a
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" before full_a
+      - name: Fetch full_a at depth 0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aksbhaskar/librephotos
+          ref: '1b5929ecfcf246e0b45bbcad4e1e87673302edaa'
+          path: full_a
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate full_a and run applicable checks
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" fetch full_a
+      - name: Start timing short_a
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" before short_a
+      - name: Fetch short_a at depth 8
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aksbhaskar/librephotos
+          ref: '1b5929ecfcf246e0b45bbcad4e1e87673302edaa'
+          path: short_a
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Validate short_a and run applicable checks
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" fetch short_a
+      - name: Start timing short_b
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" before short_b
+      - name: Fetch short_b at depth 8
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aksbhaskar/librephotos
+          ref: '1b5929ecfcf246e0b45bbcad4e1e87673302edaa'
+          path: short_b
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Validate short_b and run applicable checks
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" fetch short_b
+      - name: Start timing full_b
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" before full_b
+      - name: Fetch full_b at depth 0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aksbhaskar/librephotos
+          ref: '1b5929ecfcf246e0b45bbcad4e1e87673302edaa'
+          path: full_b
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate full_b and run applicable checks
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" fetch full_b
+      - name: Start timing recover
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" before recover
+      - name: Fetch recover at depth 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aksbhaskar/librephotos
+          ref: '1b5929ecfcf246e0b45bbcad4e1e87673302edaa'
+          path: recover
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Validate recover and run applicable checks
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" fetch recover
+      - name: Fetch recover at depth 0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aksbhaskar/librephotos
+          ref: '1b5929ecfcf246e0b45bbcad4e1e87673302edaa'
+          path: recover
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify restored history and repeat checks
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" restore recover
+      - name: Recheck metadata and compare results
+        id: summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B "$RUNNER_TEMP/verify-history.py" finish
+      - name: Save timings and diagnostic digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pr-checkout-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-history.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Require all checks and identical diagnostics
+        if: steps.summary.outputs.passed != 'true'
+        run: exit 1
