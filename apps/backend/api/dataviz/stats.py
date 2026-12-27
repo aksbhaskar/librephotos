@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from django.conf import settings
 from django.db import connection, transaction
-from django.db.models import Count, Model, Q, QuerySet, Sum
+from django.db.models import Count, Exists, Model, OuterRef, Q, QuerySet, Sum
 from django.db.models.functions import TruncMonth
 
 from api.dataviz.color_palettes import hex_palette
@@ -21,6 +21,7 @@ from api.models import (
     AlbumPlace,
     AlbumThing,
     AlbumUser,
+    AlbumUserPhoto,
     Cluster,
     Face,
     Person,
@@ -294,12 +295,8 @@ def get_count_stats(user: User) -> dict[str, int]:
         # The people with a labelled face on a visible photo.
         num_people=Count("person", distinct=True, filter=labelled),
     )
-    num_albumauto = (
-        AlbumAuto.objects.filter(owner=user)
-        .annotate(photo_count=Count("photos"))
-        .filter(Q(photo_count__gt=0))
-        .count()
-    )
+    event_links = AlbumAuto.photos.through.objects.filter(albumauto_id=OuterRef("pk"))
+    num_albumauto = AlbumAuto.objects.filter(Exists(event_links), owner=user).count()
     # The days of the timeline: every day one of the user's photos was taken on.
     num_albumdate = (
         Photo.objects.owned_by(user)
@@ -309,12 +306,8 @@ def get_count_stats(user: User) -> dict[str, int]:
         .distinct()
         .count()
     )
-    num_albumuser = (
-        AlbumUser.objects.filter(owner=user)
-        .annotate(photo_count=Count("photos"))
-        .filter(Q(photo_count__gt=0))
-        .count()
-    )
+    user_links = AlbumUserPhoto.objects.filter(albumuser_id=OuterRef("pk"))
+    num_albumuser = AlbumUser.objects.filter(Exists(user_links), owner=user).count()
 
     res = {
         "num_photos": photos["num_photos"],

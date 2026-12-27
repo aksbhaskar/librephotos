@@ -9,13 +9,17 @@ Ensures that:
 - Potential savings calculations are accurate
 """
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient, APITestCase
 
 from api.dataviz.stats import calc_megabytes, get_count_stats, median_value
 from api.models.duplicate import Duplicate
 from api.models.photo_stack import PhotoStack
 from api.tests.utils import (
+    create_test_album_auto,
+    create_test_album_user,
     create_test_duplicate,
     create_test_photo,
     create_test_stack,
@@ -361,6 +365,29 @@ class CountStatsTestCase(TestCase):
         """Test count stats when user has no photos."""
         stats = get_count_stats(self.user)
         self.assertEqual(stats["num_photos"], 0)
+
+    def test_counts_nonempty_owned_albums_without_grouping_their_photos(self):
+        other = create_test_user()
+        hidden = create_test_photo(owner=self.user, hidden=True)
+        photo = create_test_photo(owner=self.user)
+        foreign = create_test_photo(owner=other)
+        create_test_album_auto(self.user)
+        create_test_album_auto(self.user).photos.add(hidden, photo)
+        create_test_album_auto(other).photos.add(foreign)
+        create_test_album_user(self.user, title="Empty")
+        create_test_album_user(other, title="Empty").photos.add(foreign)
+        create_test_album_user(self.user).photos.add(hidden)
+        create_test_album_user(self.user).photos.add(hidden, photo)
+
+        with CaptureQueriesContext(connection) as queries:
+            stats = get_count_stats(self.user)
+
+        self.assertEqual(stats["num_albumauto"], 1)
+        self.assertEqual(stats["num_albumuser"], 2)
+        for table in ("api_albumauto_photos", "api_albumuser_photos"):
+            reads = [q["sql"] for q in queries if table in q["sql"]]
+            self.assertEqual(len(reads), 1)
+            self.assertNotIn("GROUP BY", reads[0].upper())
 
     def test_count_stats_with_photos(self):
         """Test count stats with photos."""
